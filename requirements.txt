@@ -1,12 +1,2 @@
-pypdfium2>=4.30.0
-EbookLib>=0.18
-pillow>=10.0.0
-pyphen>=0.14.0
-ftfy>=6.2.0
-lxml>=5.2.0
-pypandoc>=1.13
-python-docx>=1.1.0
-pytest>=8.0.0
-defusedxml>=0.7.1
-maturin>=1.8,<2.0
-# Optional OCR engines: rapidocr-onnxruntime or pytesseract (requires Tesseract installed)
+-e .[dev]
+# Optional OCR: install the Tesseract system package, or pip install rapidocr-onnxruntime

@@ -1,8 +1,8 @@
 """Inline typography helpers.
 
-Inline styling travels through the text pipeline as private-use sentinel
-characters so that the cleaner's string-based paragraph assembly keeps working.
-The builder converts the sentinels into real XHTML elements.
+Inline styling, links and page breaks travel through the text pipeline as
+private-use sentinel characters, so string-based paragraph assembly keeps
+working. The builder converts the sentinels into balanced XHTML.
 """
 
 from __future__ import annotations
@@ -16,33 +16,53 @@ EM_OPEN, EM_CLOSE = "\ue003", "\ue004"
 SUP_OPEN, SUP_CLOSE = "\ue005", "\ue006"
 SUB_OPEN, SUB_CLOSE = "\ue007", "\ue008"
 NOTE_OPEN, NOTE_MID, NOTE_CLOSE = "\ue009", "\ue00a", "\ue00b"
+LINK_OPEN, LINK_MID, LINK_CLOSE = "\ue00c", "\ue00d", "\ue00e"
+PAGE_OPEN, PAGE_CLOSE = "\ue00f", "\ue010"
 
-SENTINEL_RE = re.compile("[\ue001-\ue00b]")
+SENTINEL_RE = re.compile("[\ue001-\ue010]")
 NOTE_RE = re.compile(f"{NOTE_OPEN}(\\d+){NOTE_MID}([^{NOTE_CLOSE}]*){NOTE_CLOSE}")
+LINK_START_RE = re.compile(f"{LINK_OPEN}([^{LINK_MID}{LINK_CLOSE}]*){LINK_MID}")
+PAGE_RE = re.compile(f"{PAGE_OPEN}(\\d+){PAGE_CLOSE}")
 SUP_TOKEN_RE = re.compile(f"{SUP_OPEN}([^{SUP_CLOSE}]*){SUP_CLOSE}")
 NOTE_MARKER_RE = re.compile(r"^(?:\[\d{1,3}\]|\d{1,3}|[*†‡§¶]{1,3})$")
 LEADING_MARKER_RE = re.compile(r"^(\[\d{1,3}\]|\d{1,3}(?!\d)|[*†‡§¶]{1,3})[\.\):]?\s*(?=\S)")
 ZERO_WIDTH_SPACE_RE = re.compile("\u200b+")
 ZERO_WIDTH_NONBREAK_RE = re.compile("[\u2060\ufeff\ufffe\uffff]")
+_XML_INVALID = dict.fromkeys([*(c for c in range(0x20) if c not in (0x09, 0x0A, 0x0D)), *range(0xD800, 0xE000), 0xFFFE, 0xFFFF])
 
 MONO_NAME_HINTS = ("mono", "courier", "consolas", "menlo", "typewriter", "lucida console", "inconsolata", "source code")
 BOLD_NAME_HINTS = ("bold", "black", "heavy", "semibold", "demi")
 ITALIC_NAME_HINTS = ("italic", "oblique", "slanted")
-NARROW_CHARS = set("il1|.,;:!'tfjI")
-WIDE_CHARS = set("mwMW@%")
+
+
+def xml_safe(text: str) -> str:
+    return text.translate(_XML_INVALID)
+
+
+def clean_source(text: str) -> str:
+    """Remove characters from source text that would collide with sentinels or break XML."""
+    return SENTINEL_RE.sub("", xml_safe(text))
 
 
 def strip_markup(text: str) -> str:
     """Return visible text with all inline sentinels removed (note refs keep their label)."""
-    if not text:
-        return ""
-    lines = text.split("\n")
-    processed = []
-    for line in lines:
-        stripped = NOTE_RE.sub(lambda match: match.group(2), line)
-        stripped = SENTINEL_RE.sub("", stripped)
-        processed.append(stripped)
-    return "\n".join(processed)
+    if not text or not SENTINEL_RE.search(text):
+        return text or ""
+    text = NOTE_RE.sub(lambda match: match.group(2), text)
+    text = PAGE_RE.sub("", LINK_START_RE.sub("", text))
+    return SENTINEL_RE.sub("", text)
+
+
+def note_ref(note_id: int, label: str) -> str:
+    return f"{NOTE_OPEN}{note_id}{NOTE_MID}{clean_source(label)}{NOTE_CLOSE}"
+
+
+def link(target: str, inner: str) -> str:
+    return f"{LINK_OPEN}{clean_source(target)}{LINK_MID}{inner}{LINK_CLOSE}"
+
+
+def page_break(number: int) -> str:
+    return f"{PAGE_OPEN}{number}{PAGE_CLOSE}"
 
 
 def normalize_invisible_separators(text: str) -> str:
@@ -73,9 +93,10 @@ def is_mono_font(font: str, flags: int) -> bool:
 @dataclass(frozen=True)
 class StyledRun:
     text: str
-    bold: bool
-    italic: bool
-    position: str  # "base", "sup" or "sub"
+    bold: bool = False
+    italic: bool = False
+    position: str = "base"  # "base", "sup" or "sub"
+    href: str = ""
 
 
 def span_position(size: float, origin_y: float | None, base_size: float, base_y: float | None, flags: int) -> str:
@@ -99,8 +120,8 @@ def span_position(size: float, origin_y: float | None, base_size: float, base_y:
 def render_runs(runs: Sequence[StyledRun]) -> str:
     merged: list[StyledRun] = []
     for run in runs:
-        if merged and (merged[-1].bold, merged[-1].italic, merged[-1].position) == (run.bold, run.italic, run.position):
-            merged[-1] = StyledRun(merged[-1].text + run.text, run.bold, run.italic, run.position)
+        if merged and (merged[-1].bold, merged[-1].italic, merged[-1].position, merged[-1].href) == (run.bold, run.italic, run.position, run.href):
+            merged[-1] = StyledRun(merged[-1].text + run.text, run.bold, run.italic, run.position, run.href)
         else:
             merged.append(run)
     parts: list[str] = []
@@ -120,6 +141,8 @@ def render_runs(runs: Sequence[StyledRun]) -> str:
             wrapped = f"{EM_OPEN}{wrapped}{EM_CLOSE}"
         if run.bold:
             wrapped = f"{STRONG_OPEN}{wrapped}{STRONG_CLOSE}"
+        if run.href:
+            wrapped = link(run.href, wrapped)
         parts.append(f"{lead}{wrapped}{trail}")
     return "".join(parts)
 
@@ -140,17 +163,7 @@ def link_note_refs(markup: str, mapping: dict[str, int], used_keys: set[str] | N
             return f"{NOTE_OPEN}{mapping[key]}{NOTE_MID}{token}{NOTE_CLOSE}"
         return match.group(0)
 
+    # A PDF link wrapped around a note marker yields to the note reference.
+    markup = re.sub(f"{LINK_OPEN}[^{LINK_MID}]*{LINK_MID}({SUP_OPEN}[^{SUP_CLOSE}]*{SUP_CLOSE}){LINK_CLOSE}",
+                    lambda m: m.group(1) if normalize_marker(m.group(1)[1:-1]) in mapping else m.group(0), markup)
     return SUP_TOKEN_RE.sub(substitute, markup)
-
-
-def is_uniform_pitch(spans: Sequence[tuple[str, float]]) -> bool:
-    """True when every (text, width) pair has the same per-character advance."""
-    samples = [(text, width) for text, width in spans if len(text) >= 6 and width > 0]
-    if len(samples) < 3:
-        return False
-    pitches = [width / len(text) for text, width in samples]
-    mean = sum(pitches) / len(pitches)
-    if mean <= 0 or any(abs(pitch - mean) / mean > 0.04 for pitch in pitches):
-        return False
-    joined = "".join(text for text, _ in samples)
-    return any(ch in NARROW_CHARS for ch in joined) and any(ch in WIDE_CHARS or ch.isupper() for ch in joined)

@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: rustup update stable && rustup default stable
+      - name: Install optional local tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pandoc libreoffice-writer
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: pip install -e ".[dev]"
+      - name: Fetch pinned EPUBCheck (SHA-256 verified)
+        run: python -m pdf_to_epub.epubcheck epubcheck
+      - name: pytest, including EPUBCheck on fixture books
+        env:
+          REQUIRE_EPUBCHECK: "1"
+          REQUIRE_OFFICE_TOOLS: "1"
+        run: pytest -ra
+      - name: pyright
+        if: matrix.python-version == '3.13'
+        run: pyright
+      - name: Wheel ships only the pdf_to_epub package
+        if: matrix.python-version == '3.13'
+        run: |
+          maturin build --release --out "$RUNNER_TEMP/dist"
+          python - "$RUNNER_TEMP"/dist/*.whl <<'PY'
+          import sys, zipfile
+          top = {n.split("/")[0] for n in zipfile.ZipFile(sys.argv[1]).namelist()}
+          extra = {t for t in top if t != "pdf_to_epub" and not t.endswith(".dist-info")}
+          assert "pdf_to_epub" in top and not extra, top
+          PY

@@ -3,10 +3,12 @@ import os
 import tempfile
 import zipfile
 
-from cleaner import ChapterContent, FlowImageUnit, FlowTextUnit, PdfCleaner
-from epub_builder import EPUB_CSS, EpubBuilder
-from extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, TextBlockData
-from layout import LayoutAnalyzer
+from pdf_to_epub.cleaner import ChapterContent, FlowImageUnit, FlowTextUnit, PdfCleaner
+from pdf_to_epub.builder import EPUB_CSS, EpubBuilder
+from pdf_to_epub.extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, TextBlockData
+from pdf_to_epub.layout import LayoutAnalyzer
+from pdf_to_epub.inline import strip_markup
+from fixtures import png_bytes
 
 
 class PdfPipelineTests(unittest.TestCase):
@@ -45,7 +47,7 @@ class PdfPipelineTests(unittest.TestCase):
 
         cleaned = PdfCleaner().clean(document)
         paragraphs = [
-            item.text
+            strip_markup(item.text)
             for chapter in cleaned.chapters
             for item in chapter.items
             if isinstance(item, FlowTextUnit) and item.kind == "paragraph"
@@ -58,7 +60,7 @@ class PdfPipelineTests(unittest.TestCase):
             title='Chapter 1',
             items=(
                 FlowTextUnit(kind='heading', text='Chapter 1', y=10.0, page_number=1, font_size=18.0, bold_ratio=0.75, level=1),
-                FlowImageUnit(kind='image', y=80.0, page_number=1, image_bytes=b'fake-image-data', extension='png', alt='Diagram'),
+                FlowImageUnit(kind='image', y=80.0, page_number=1, image_bytes=png_bytes(), extension='png', alt='Diagram'),
                 FlowTextUnit(kind='paragraph', text='Some body copy here.', y=160.0, page_number=1, font_size=12.0, bold_ratio=0.0, level=0),
             ),
         )
@@ -84,7 +86,7 @@ class PdfPipelineTests(unittest.TestCase):
         html_item, _ = EpubBuilder('out.epub')._build_chapter(1, chapter)
         content = html_item.content.decode('utf-8')
 
-        self.assertIn('<h1 class="chapter-title">Chapter 1 <span class="subtitle">The Calling</span></h1>', content)
+        self.assertIn('class="chapter-title">Chapter 1 <span class="subtitle">The Calling</span></h1>', content)
 
     def test_micro_image_blocks_are_ignored(self):
         extractor = PdfExtractor('unused.pdf')
@@ -130,7 +132,7 @@ class PdfPipelineTests(unittest.TestCase):
 
         cleaned = PdfCleaner().clean(document)
         paragraphs = [
-            item.text
+            strip_markup(item.text)
             for chapter in cleaned.chapters
             for item in chapter.items
             if isinstance(item, FlowTextUnit) and item.kind == 'paragraph'
@@ -156,7 +158,7 @@ class PdfPipelineTests(unittest.TestCase):
 
         cleaned = PdfCleaner().clean(ExtractedDocument(pages=(first_page, second_page)))
         paragraphs = [
-            item.text
+            strip_markup(item.text)
             for chapter in cleaned.chapters
             for item in chapter.items
             if isinstance(item, FlowTextUnit) and item.kind == 'paragraph'
@@ -181,7 +183,7 @@ class PdfPipelineTests(unittest.TestCase):
         )
 
         cleaned = PdfCleaner().clean(ExtractedDocument(pages=(first_page, second_page)))
-        paragraphs = [item.text for chapter in cleaned.chapters for item in chapter.items if isinstance(item, FlowTextUnit) and item.kind == 'paragraph']
+        paragraphs = [strip_markup(item.text) for chapter in cleaned.chapters for item in chapter.items if isinstance(item, FlowTextUnit) and item.kind == 'paragraph']
 
         self.assertEqual(paragraphs, ['The paragraph continues Next page continues it.'])
 
@@ -194,9 +196,9 @@ class PdfPipelineTests(unittest.TestCase):
             images=(),
         )
 
-        self.assertEqual(LayoutAnalyzer().column_index(page, 800.0), 0)
+        self.assertEqual(len(LayoutAnalyzer().column_edges([b.bbox for b in page.text_blocks], page.width)), 1)
 
-    def test_single_line_body_sized_margin_block_is_artifact(self):
+    def test_repeated_margin_block_is_artifact(self):
         block = TextBlockData(
             page_number=1,
             block_index=0,
@@ -209,7 +211,9 @@ class PdfPipelineTests(unittest.TestCase):
         )
         page = PageData(1, 600.0, 800.0, (block,), ())
 
-        self.assertTrue(LayoutAnalyzer().is_margin_artifact(page, block, 12.0))
+        layout = LayoutAnalyzer()
+        self.assertFalse(layout.is_running_head(page, block, 12.0, layout.repeated_margin_texts([page], 12.0)))
+        self.assertTrue(layout.is_running_head(page, block, 12.0, layout.repeated_margin_texts([page, page], 12.0)))
 
     def test_chapter_title_line_stays_with_chapter_label(self):
         blocks = (
@@ -224,7 +228,7 @@ class PdfPipelineTests(unittest.TestCase):
         self.assertEqual(len(cleaned.chapters), 1)
         self.assertIn('Chapter 4', cleaned.chapters[0].title)
         self.assertIn('A Seed is Sown', cleaned.chapters[0].title)
-    def test_copyright_page_is_own_chapter_without_catalog_ids(self):
+    def test_copyright_page_is_own_chapter_with_all_lines(self):
         def block(i, y, text):
             line = LineData(text, (40.0, y, 300.0, y + 12.0), ())
             return TextBlockData(1, i, (40.0, y, 300.0, y + 12.0), (line,), text, 12.0, 12.0, 0.0)
@@ -248,7 +252,7 @@ class PdfPipelineTests(unittest.TestCase):
             [
                 '© 2026 Jane Doe. All rights reserved.',
                 'No part of this book may be reproduced in any form or by any means without permission.',
-                'Edited by John Roe',
+                *texts[3:],
             ],
         )
     def test_centered_ragged_lines_become_verse_not_a_run_on_paragraph(self):
@@ -295,7 +299,7 @@ class PdfPipelineTests(unittest.TestCase):
             title='Chapter 1',
             items=(FlowTextUnit(kind='heading', text='Chapter 1', y=10.0, page_number=1, font_size=18.0, bold_ratio=0.8),),
         )
-        from cleaner import CleanedDocument
+        from pdf_to_epub.cleaner import CleanedDocument
 
         document = CleanedDocument(chapters=(chapter,))
 
@@ -321,8 +325,8 @@ class PdfPipelineTests(unittest.TestCase):
         self.assertTrue(cleaner_ocr._is_noise_text('zzzzzz'))
 
     def test_zip_slip_payload_raises_security_exception(self):
-        from archive_security import ArchiveSecurityError, safe_extract_archive
-        import rust_bridge
+        from pdf_to_epub.archive_security import ArchiveSecurityError, safe_extract_archive
+        from pdf_to_epub import rust_bridge as rust_bridge
 
         with tempfile.TemporaryDirectory() as temp_dir:
             evil_zip = os.path.join(temp_dir, 'slip.zip')
@@ -342,7 +346,7 @@ class PdfPipelineTests(unittest.TestCase):
                 )
 
     def test_decompression_bomb_payload_aborts(self):
-        from archive_security import ArchiveSecurityError, safe_extract_archive
+        from pdf_to_epub.archive_security import ArchiveSecurityError, safe_extract_archive
 
         with tempfile.TemporaryDirectory() as temp_dir:
             bomb_zip = os.path.join(temp_dir, 'bomb.zip')
@@ -355,17 +359,17 @@ class PdfPipelineTests(unittest.TestCase):
                     safe_extract_archive(z, extract_dest)
 
     def test_xml_entity_expansion_rejected(self):
-        import defusedxml.ElementTree as ET
-        from defusedxml.common import DTDForbidden, EntitiesForbidden
+        from pdf_to_epub.errors import UnsafeXmlError
+        from pdf_to_epub.safexml import parse_xml
 
-        xxe_payload = '<!DOCTYPE test [<!ENTITY xxe "expansion">]><test>&xxe;</test>'
-        with self.assertRaises((DTDForbidden, EntitiesForbidden, ValueError, Exception)):
-            ET.fromstring(xxe_payload, forbid_dtd=True)
+        xxe_payload = b'<!DOCTYPE test [<!ENTITY xxe "expansion">]><test>&xxe;</test>'
+        with self.assertRaises(UnsafeXmlError):
+            parse_xml(xxe_payload)
 
     def test_command_injection_filename_handled_safely(self):
         import subprocess
         from unittest.mock import patch
-        import epubcheck_harvester
+        from pdf_to_epub import epubcheck as epubcheck_harvester
 
         with tempfile.TemporaryDirectory() as temp_dir:
             fake_epub = os.path.join(temp_dir, 'book;calc.exe;&echo hacked.epub')

@@ -1,434 +1,379 @@
+//! Multi-column reading order and table-grid snapping.
+//! `pdf_to_epub/rust_bridge.py` mirrors this algorithm; keep the two in step.
+
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+const MAX_DEPTH: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
-pub struct BoundingBox {
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
+pub struct BBox {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
 }
 
-impl BoundingBox {
-    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
-        Self { x0, y0, x1, y1 }
+impl BBox {
+    pub fn new(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        let f = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let (x0, y0, x1, y1) = (f(x0), f(y0), f(x1), f(y1));
+        BBox { x0: x0.min(x1), y0: y0.min(y1), x1: x0.max(x1), y1: y0.max(y1) }
     }
-
-    pub fn width(&self) -> f32 {
-        (self.x1 - self.x0).max(0.0)
-    }
-
-    #[allow(dead_code)]
-    pub fn height(&self) -> f32 {
-        (self.y1 - self.y0).max(0.0)
+    fn width(&self) -> f64 {
+        self.x1 - self.x0
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TextBlock {
-    pub bbox: BoundingBox,
-    pub text: String,
-    #[allow(dead_code)]
-    pub original_index: usize,
+fn cmp(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
 }
 
-fn extract_block(obj: &Bound<'_, PyAny>, index: usize) -> PyResult<TextBlock> {
-    let bbox = if let Ok(bbox_item) = obj.get_item("bbox") {
-        if let Ok(seq) = bbox_item.extract::<(f32, f32, f32, f32)>() {
-            BoundingBox::new(seq.0, seq.1, seq.2, seq.3)
-        } else if let Ok(list) = bbox_item.extract::<Vec<f32>>() {
-            if list.len() >= 4 {
-                BoundingBox::new(list[0], list[1], list[2], list[3])
-            } else {
-                BoundingBox::new(0.0, 0.0, 0.0, 0.0)
+fn gutter(width: f64) -> f64 {
+    (width * 0.015).max(8.0)
+}
+
+struct Ctx<'a> {
+    b: &'a [BBox],
+    width: f64,
+    rtl: bool,
+}
+
+impl Ctx<'_> {
+    fn lead(&self, i: usize) -> f64 {
+        if self.rtl { -self.b[i].x1 } else { self.b[i].x0 }
+    }
+
+    /// Top-to-bottom order; boxes sharing a visual row are ordered along the writing direction.
+    fn rows(&self, idx: &[usize]) -> Vec<usize> {
+        let mut sorted = idx.to_vec();
+        sorted.sort_by(|&i, &j| cmp(self.b[i].y0, self.b[j].y0).then(cmp(self.lead(i), self.lead(j))).then(i.cmp(&j)));
+        let mut out = Vec::with_capacity(sorted.len());
+        let mut start = 0;
+        while start < sorted.len() {
+            let first = self.b[sorted[start]];
+            let mut end = start + 1;
+            while end < sorted.len() {
+                let next = self.b[sorted[end]];
+                let overlap = first.y1.min(next.y1) - next.y0;
+                let shorter = (first.y1 - first.y0).min(next.y1 - next.y0);
+                if shorter > 0.0 && overlap >= shorter * 0.5 {
+                    end += 1;
+                } else {
+                    break;
+                }
             }
-        } else {
-            BoundingBox::new(0.0, 0.0, 0.0, 0.0)
+            let row = &mut sorted[start..end];
+            row.sort_by(|&i, &j| cmp(self.lead(i), self.lead(j)).then(cmp(self.b[i].y0, self.b[j].y0)).then(i.cmp(&j)));
+            out.extend_from_slice(row);
+            start = end;
         }
-    } else {
-        let x0 = obj.get_item("x0").and_then(|v| v.extract::<f32>()).unwrap_or(0.0);
-        let y0 = obj.get_item("y0").and_then(|v| v.extract::<f32>()).unwrap_or(0.0);
-        let x1 = obj.get_item("x1").and_then(|v| v.extract::<f32>()).unwrap_or(x0);
-        let y1 = obj.get_item("y1").and_then(|v| v.extract::<f32>()).unwrap_or(y0);
-        BoundingBox::new(x0, y0, x1, y1)
-    };
-
-    let text = if let Ok(t) = obj.get_item("text") {
-        t.extract::<String>().unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    Ok(TextBlock {
-        bbox,
-        text,
-        original_index: index,
-    })
-}
-
-pub fn detect_columns_internal(blocks: &[TextBlock], page_width: f32) -> Vec<Vec<usize>> {
-    let non_empty: Vec<&TextBlock> = blocks.iter().filter(|b| !b.text.trim().is_empty()).collect();
-    if non_empty.is_empty() {
-        let mut all_indices: Vec<usize> = (0..blocks.len()).collect();
-        all_indices.sort_by(|&i, &j| {
-            blocks[i].bbox.y0.partial_cmp(&blocks[j].bbox.y0).unwrap_or(std::cmp::Ordering::Equal)
-                .then(blocks[i].bbox.x0.partial_cmp(&blocks[j].bbox.x0).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        return vec![all_indices];
+        out
     }
 
-    if non_empty.iter().any(|b| b.bbox.width() > page_width * 0.55) {
-        let mut all_indices: Vec<usize> = (0..blocks.len()).collect();
-        all_indices.sort_by(|&i, &j| {
-            blocks[i].bbox.y0.partial_cmp(&blocks[j].bbox.y0).unwrap_or(std::cmp::Ordering::Equal)
-                .then(blocks[i].bbox.x0.partial_cmp(&blocks[j].bbox.x0).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        return vec![all_indices];
+    /// Split on vertical whitespace. Returns groups left-to-right with their x extents.
+    fn split(&self, idx: &[usize]) -> Vec<(f64, f64, Vec<usize>)> {
+        let mut sorted = idx.to_vec();
+        sorted.sort_by(|&i, &j| cmp(self.b[i].x0, self.b[j].x0).then(cmp(self.b[i].x1, self.b[j].x1)).then(i.cmp(&j)));
+        let min_gap = gutter(self.width);
+        let mut groups: Vec<(f64, f64, Vec<usize>)> = Vec::new();
+        for i in sorted {
+            let bx = self.b[i];
+            match groups.last_mut() {
+                Some(g) if bx.x0 - g.1 < min_gap => {
+                    g.1 = g.1.max(bx.x1);
+                    g.2.push(i);
+                }
+                _ => groups.push((bx.x0, bx.x1, vec![i])),
+            }
+        }
+        groups
     }
 
-    let mut left_edges: Vec<f32> = non_empty.iter().map(|b| b.bbox.x0).collect();
-    left_edges.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    left_edges.dedup_by(|a, b| (*a - *b).abs() < 1.0);
-
-    let min_edge = left_edges.first().copied().unwrap_or(0.0);
-    let max_edge = left_edges.last().copied().unwrap_or(0.0);
-    if left_edges.len() < 2 || (max_edge - min_edge) < 80.0_f32.max(page_width * 0.12) {
-        let mut all_indices: Vec<usize> = (0..blocks.len()).collect();
-        all_indices.sort_by(|&i, &j| {
-            blocks[i].bbox.y0.partial_cmp(&blocks[j].bbox.y0).unwrap_or(std::cmp::Ordering::Equal)
-                .then(blocks[i].bbox.x0.partial_cmp(&blocks[j].bbox.x0).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        return vec![all_indices];
+    fn span(&self, idx: &[usize]) -> (f64, f64) {
+        idx.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &i| (lo.min(self.b[i].y0), hi.max(self.b[i].y1)))
     }
 
-    let split = (min_edge + max_edge) / 2.0;
-    let mut col0 = Vec::new();
-    let mut col1 = Vec::new();
+    /// Columns must be reasonably wide; inside a sub-band they must also sit side by side.
+    fn plausible(&self, groups: &[(f64, f64, Vec<usize>)], strict: bool) -> bool {
+        if groups.len() < 2 || groups.iter().any(|g| g.1 - g.0 < self.width * 0.08) {
+            return false;
+        }
+        if !strict {
+            return true;
+        }
+        groups.windows(2).all(|w| {
+            let (a, b) = (self.span(&w[0].2), self.span(&w[1].2));
+            a.1.min(b.1) - a.0.max(b.0) > 0.0
+        }) && groups.iter().any(|g| g.2.len() >= 2)
+    }
 
-    for (idx, b) in blocks.iter().enumerate() {
-        if b.bbox.x0 < split {
-            col0.push(idx);
-        } else {
-            col1.push(idx);
+    fn emit(&self, mut groups: Vec<(f64, f64, Vec<usize>)>, depth: usize, out: &mut Vec<usize>) {
+        if self.rtl {
+            groups.reverse();
+        }
+        for g in groups {
+            self.order(&g.2, depth + 1, out);
         }
     }
 
-    col0.sort_by(|&i, &j| {
-        blocks[i].bbox.y0.partial_cmp(&blocks[j].bbox.y0).unwrap_or(std::cmp::Ordering::Equal)
-            .then(blocks[i].bbox.x0.partial_cmp(&blocks[j].bbox.x0).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    col1.sort_by(|&i, &j| {
-        blocks[i].bbox.y0.partial_cmp(&blocks[j].bbox.y0).unwrap_or(std::cmp::Ordering::Equal)
-            .then(blocks[i].bbox.x0.partial_cmp(&blocks[j].bbox.x0).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    vec![col0, col1]
-}
-
-pub fn sort_reading_order_indices(blocks: &[TextBlock], page_width: f32) -> Vec<usize> {
-    let columns = detect_columns_internal(blocks, page_width);
-    let mut result = Vec::with_capacity(blocks.len());
-    for col in columns {
-        result.extend(col);
-    }
-    result
-}
-
-#[pyfunction]
-#[pyo3(signature = (blocks, page_width=None))]
-pub fn sort_reading_order(
-    py: Python<'_>,
-    blocks: Vec<Bound<'_, PyAny>>,
-    page_width: Option<f32>,
-) -> PyResult<Vec<PyObject>> {
-    let mut extracted = Vec::with_capacity(blocks.len());
-    for (i, obj) in blocks.into_iter().enumerate() {
-        let block = extract_block(&obj, i)?;
-        extracted.push((block, obj.unbind()));
-    }
-
-    let indices = py.allow_threads(|| {
-        let blocks_only: Vec<TextBlock> = extracted.iter().map(|(b, _)| b.clone()).collect();
-        let width = page_width.unwrap_or_else(|| {
-            blocks_only.iter().map(|b| b.bbox.x1).fold(612.0_f32, f32::max)
-        });
-        sort_reading_order_indices(&blocks_only, width)
-    });
-
-    let mut result = Vec::with_capacity(indices.len());
-    for idx in indices {
-        result.push(extracted[idx].1.clone_ref(py));
-    }
-    Ok(result)
-}
-
-#[pyfunction]
-#[pyo3(signature = (blocks, page_width))]
-pub fn detect_columns(
-    py: Python<'_>,
-    blocks: Vec<Bound<'_, PyAny>>,
-    page_width: f32,
-) -> PyResult<Vec<Vec<PyObject>>> {
-    let mut extracted = Vec::with_capacity(blocks.len());
-    for (i, obj) in blocks.into_iter().enumerate() {
-        let block = extract_block(&obj, i)?;
-        extracted.push((block, obj.unbind()));
-    }
-
-    let col_indices = py.allow_threads(|| {
-        let blocks_only: Vec<TextBlock> = extracted.iter().map(|(b, _)| b.clone()).collect();
-        detect_columns_internal(&blocks_only, page_width)
-    });
-
-    let mut result = Vec::with_capacity(col_indices.len());
-    for indices in col_indices {
-        let mut col_list = Vec::with_capacity(indices.len());
-        for idx in indices {
-            col_list.push(extracted[idx].1.clone_ref(py));
+    fn order(&self, idx: &[usize], depth: usize, out: &mut Vec<usize>) {
+        if idx.len() <= 1 || depth > MAX_DEPTH {
+            out.extend(self.rows(idx));
+            return;
         }
-        result.push(col_list);
+        let groups = self.split(idx);
+        if self.plausible(&groups, depth > 0) {
+            self.emit(groups, depth, out);
+            return;
+        }
+        // Look for columns interrupted by spanning blocks such as a full-width title.
+        let narrow: Vec<usize> = idx.iter().copied().filter(|&i| self.b[i].width() <= self.width * 0.5).collect();
+        let candidates = self.split(&narrow);
+        if narrow.len() < idx.len() && candidates.len() >= 2 {
+            let cuts: Vec<f64> = candidates.windows(2).map(|w| (w[0].1 + w[1].0) / 2.0).collect();
+            let mut band: Vec<usize> = Vec::new();
+            let mut sorted = idx.to_vec();
+            sorted.sort_by(|&i, &j| cmp(self.b[i].y0, self.b[j].y0).then(cmp(self.lead(i), self.lead(j))).then(i.cmp(&j)));
+            for i in sorted {
+                let bx = self.b[i];
+                if cuts.iter().any(|&c| bx.x0 < c && bx.x1 > c) {
+                    self.flush(&band, depth, out);
+                    band.clear();
+                    out.push(i);
+                } else {
+                    band.push(i);
+                }
+            }
+            self.flush(&band, depth, out);
+            return;
+        }
+        out.extend(self.rows(idx));
     }
-    Ok(result)
+
+    fn flush(&self, band: &[usize], depth: usize, out: &mut Vec<usize>) {
+        if !band.is_empty() {
+            self.order(band, depth + 1, out);
+        }
+    }
+}
+
+fn default_width(b: &[BBox], width: Option<f64>) -> f64 {
+    match width {
+        Some(w) if w.is_finite() && w > 0.0 => w,
+        _ if b.is_empty() => 612.0,
+        _ => b.iter().map(|x| x.x1).fold(0.0, f64::max),
+    }
+}
+
+pub fn reading_order(b: &[BBox], width: Option<f64>, rtl: bool) -> Vec<usize> {
+    let ctx = Ctx { b, width: default_width(b, width), rtl };
+    let idx: Vec<usize> = (0..b.len()).collect();
+    let mut out = Vec::with_capacity(b.len());
+    ctx.order(&idx, 0, &mut out);
+    out
+}
+
+pub fn columns(b: &[BBox], width: f64, rtl: bool) -> Vec<Vec<usize>> {
+    let ctx = Ctx { b, width: default_width(b, Some(width)), rtl };
+    let idx: Vec<usize> = (0..b.len()).collect();
+    let mut groups = ctx.split(&idx);
+    if !ctx.plausible(&groups, false) {
+        let narrow: Vec<usize> = idx.iter().copied().filter(|&i| b[i].width() <= ctx.width * 0.5).collect();
+        groups = ctx.split(&narrow);
+        if !ctx.plausible(&groups, true) {
+            return vec![ctx.rows(&idx)];
+        }
+        for &i in &idx {
+            if b[i].width() > ctx.width * 0.5 {
+                let k = groups.iter().rposition(|g| g.0 <= b[i].x0).unwrap_or(0);
+                groups[k].2.push(i);
+            }
+        }
+    }
+    if rtl {
+        groups.reverse();
+    }
+    groups.iter().map(|g| ctx.rows(&g.2)).collect()
+}
+
+fn extract(obj: &Bound<'_, PyAny>) -> BBox {
+    if let Ok(item) = obj.get_item("bbox") {
+        return match item.extract::<Vec<f64>>() {
+            Ok(v) if v.len() >= 4 => BBox::new(v[0], v[1], v[2], v[3]),
+            _ => BBox::new(0.0, 0.0, 0.0, 0.0),
+        };
+    }
+    let get = |k: &str, d: f64| obj.get_item(k).and_then(|v| v.extract::<f64>()).unwrap_or(d);
+    let (x0, y0) = (get("x0", 0.0), get("y0", 0.0));
+    BBox::new(x0, y0, get("x1", x0), get("y1", y0))
+}
+
+fn pick(py: Python<'_>, objs: &[Py<PyAny>], order: &[usize]) -> Vec<Py<PyAny>> {
+    order.iter().map(|&i| objs[i].clone_ref(py)).collect()
 }
 
 #[pyfunction]
-#[pyo3(signature = (pages_blocks, page_width=None))]
+#[pyo3(signature = (blocks, page_width=None, rtl=false))]
+pub fn sort_reading_order(py: Python<'_>, blocks: Vec<Bound<'_, PyAny>>, page_width: Option<f64>, rtl: bool) -> Vec<Py<PyAny>> {
+    let boxes: Vec<BBox> = blocks.iter().map(extract).collect();
+    let objs: Vec<Py<PyAny>> = blocks.into_iter().map(|o| o.unbind()).collect();
+    let order = py.detach(|| reading_order(&boxes, page_width, rtl));
+    pick(py, &objs, &order)
+}
+
+#[pyfunction]
+#[pyo3(signature = (blocks, page_width, rtl=false))]
+pub fn detect_columns(py: Python<'_>, blocks: Vec<Bound<'_, PyAny>>, page_width: f64, rtl: bool) -> Vec<Vec<Py<PyAny>>> {
+    let boxes: Vec<BBox> = blocks.iter().map(extract).collect();
+    let objs: Vec<Py<PyAny>> = blocks.into_iter().map(|o| o.unbind()).collect();
+    py.detach(|| columns(&boxes, page_width, rtl)).iter().map(|c| pick(py, &objs, c)).collect()
+}
+
+#[pyfunction]
+#[pyo3(signature = (pages_blocks, page_width=None, rtl=false, page_widths=None))]
 pub fn batch_sort_reading_order(
     py: Python<'_>,
     pages_blocks: Vec<Vec<Bound<'_, PyAny>>>,
-    page_width: Option<f32>,
-) -> PyResult<Vec<Vec<PyObject>>> {
-    let mut extracted_pages: Vec<Vec<(TextBlock, PyObject)>> = Vec::with_capacity(pages_blocks.len());
-    for page in pages_blocks {
-        let mut page_blocks = Vec::with_capacity(page.len());
-        for (i, obj) in page.into_iter().enumerate() {
-            let block = extract_block(&obj, i)?;
-            page_blocks.push((block, obj.unbind()));
-        }
-        extracted_pages.push(page_blocks);
-    }
-
-    let sorted_indices: Vec<Vec<usize>> = py.allow_threads(|| {
-        extracted_pages
+    page_width: Option<f64>,
+    rtl: bool,
+    page_widths: Option<Vec<f64>>,
+) -> Vec<Vec<Py<PyAny>>> {
+    let boxes: Vec<Vec<BBox>> = pages_blocks.iter().map(|p| p.iter().map(extract).collect()).collect();
+    let orders: Vec<Vec<usize>> = py.detach(|| {
+        boxes
             .par_iter()
-            .map(|page_blocks| {
-                let blocks_only: Vec<TextBlock> = page_blocks.iter().map(|(b, _)| b.clone()).collect();
-                let width = page_width.unwrap_or_else(|| {
-                    blocks_only.iter().map(|b| b.bbox.x1).fold(612.0_f32, f32::max)
-                });
-                sort_reading_order_indices(&blocks_only, width)
+            .enumerate()
+            .map(|(n, page)| {
+                let w = page_widths.as_ref().and_then(|w| w.get(n).copied()).or(page_width);
+                reading_order(page, w, rtl)
             })
             .collect()
     });
+    pages_blocks
+        .into_iter()
+        .zip(orders)
+        .map(|(page, order)| order.into_iter().map(|i| page[i].clone().unbind()).collect())
+        .collect()
+}
 
-    let mut result = Vec::with_capacity(extracted_pages.len());
-    for (page_blocks, indices) in extracted_pages.into_iter().zip(sorted_indices) {
-        let mut sorted_page = Vec::with_capacity(indices.len());
-        for idx in indices {
-            sorted_page.push(page_blocks[idx].1.clone_ref(py));
+fn snap(mut coords: Vec<f64>, tol: f64) -> Vec<f64> {
+    coords.sort_by(|a, b| cmp(*a, *b));
+    let mut out = Vec::new();
+    let (mut sum, mut n) = (0.0, 0usize);
+    for v in coords {
+        if n > 0 && (v - sum / n as f64).abs() > tol {
+            out.push(sum / n as f64);
+            sum = 0.0;
+            n = 0;
         }
-        result.push(sorted_page);
+        sum += v;
+        n += 1;
     }
-
-    Ok(result)
+    if n > 0 {
+        out.push(sum / n as f64);
+    }
+    out
 }
 
-#[derive(Clone, Copy)]
-pub struct CellMeta {
-    pub row: usize,
-    pub col: usize,
-    pub rowspan: usize,
-    pub colspan: usize,
+fn closest(bounds: &[f64], v: f64) -> usize {
+    let k = bounds.partition_point(|&b| b < v);
+    if k == 0 {
+        0
+    } else if k == bounds.len() || v - bounds[k - 1] <= bounds[k] - v {
+        k - 1
+    } else {
+        k
+    }
 }
 
-fn snap_coordinates(coords: &[f32], tol: f32) -> Vec<f32> {
-    if coords.is_empty() {
-        return Vec::new();
-    }
-    let mut sorted = coords.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+type Meta = (usize, usize, usize, usize);
 
-    let mut snapped = Vec::new();
-    let mut current_cluster = vec![sorted[0]];
-
-    for &val in &sorted[1..] {
-        let mean: f32 = current_cluster.iter().sum::<f32>() / current_cluster.len() as f32;
-        if (val - mean).abs() <= tol {
-            current_cluster.push(val);
-        } else {
-            snapped.push(mean);
-            current_cluster = vec![val];
-        }
+fn grid(cells: &[BBox], tol: f64) -> (Vec<Vec<usize>>, Vec<Meta>) {
+    let xs = snap(cells.iter().flat_map(|c| [c.x0, c.x1]).collect(), tol);
+    let ys = snap(cells.iter().flat_map(|c| [c.y0, c.y1]).collect(), tol);
+    let mut rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut meta = Vec::with_capacity(cells.len());
+    for (i, c) in cells.iter().enumerate() {
+        let (col, row) = (closest(&xs, c.x0), closest(&ys, c.y0));
+        let colspan = closest(&xs, c.x1).saturating_sub(col).max(1);
+        let rowspan = closest(&ys, c.y1).saturating_sub(row).max(1);
+        meta.push((row, col, rowspan, colspan));
+        rows.entry(row).or_default().push(i);
     }
-    if !current_cluster.is_empty() {
-        snapped.push(current_cluster.iter().sum::<f32>() / current_cluster.len() as f32);
-    }
-    snapped
-}
-
-fn closest_boundary(boundaries: &[f32], val: f32) -> usize {
-    boundaries
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            (val - *a).abs().partial_cmp(&(val - *b).abs()).unwrap_or(std::cmp::Ordering::Equal)
+    let rows = rows
+        .into_values()
+        .map(|mut r| {
+            r.sort_by_key(|&i| meta[i].1);
+            r
         })
-        .map(|(idx, _)| idx)
-        .unwrap_or(0)
-}
-
-fn compute_table_grid(cell_data: &[(BoundingBox, PyObject)], tol: f32) -> (Vec<Vec<usize>>, Vec<CellMeta>) {
-    let mut x_coords = Vec::new();
-    let mut y_coords = Vec::new();
-
-    for (bbox, _) in cell_data {
-        x_coords.push(bbox.x0);
-        x_coords.push(bbox.x1);
-        y_coords.push(bbox.y0);
-        y_coords.push(bbox.y1);
-    }
-
-    let x_snapped = snap_coordinates(&x_coords, tol);
-    let y_snapped = snap_coordinates(&y_coords, tol);
-
-    let mut metadata = Vec::with_capacity(cell_data.len());
-    let mut rows_map: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
-
-    for (idx, (bbox, _)) in cell_data.iter().enumerate() {
-        let col_start = closest_boundary(&x_snapped, bbox.x0);
-        let col_end = closest_boundary(&x_snapped, bbox.x1).max(col_start + 1);
-        let row_start = closest_boundary(&y_snapped, bbox.y0);
-        let row_end = closest_boundary(&y_snapped, bbox.y1).max(row_start + 1);
-
-        let colspan = (col_end - col_start).max(1);
-        let rowspan = (row_end - row_start).max(1);
-
-        metadata.push(CellMeta {
-            row: row_start,
-            col: col_start,
-            rowspan,
-            colspan,
-        });
-
-        rows_map.entry(row_start).or_default().push((col_start, idx));
-    }
-
-    let mut grid_rows = Vec::new();
-    for (_, mut row_cells) in rows_map {
-        row_cells.sort_by_key(|&(col, _)| col);
-        grid_rows.push(row_cells.into_iter().map(|(_, idx)| idx).collect());
-    }
-
-    (grid_rows, metadata)
+        .collect();
+    (rows, meta)
 }
 
 #[pyfunction]
 #[pyo3(signature = (cells, tolerance=3.0))]
-pub fn reconstruct_table_grid(
-    py: Python<'_>,
-    cells: Vec<Bound<'_, PyAny>>,
-    tolerance: f32,
-) -> PyResult<Vec<Vec<PyObject>>> {
-    if cells.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let tol = if tolerance <= 0.0 { 3.0 } else { tolerance };
-
-    let mut cell_data = Vec::with_capacity(cells.len());
-    for (i, obj) in cells.into_iter().enumerate() {
-        let block = extract_block(&obj, i)?;
-        cell_data.push((block.bbox, obj.unbind()));
-    }
-
-    let (grid_rows, cell_metadata) = py.allow_threads(|| {
-        compute_table_grid(&cell_data, tol)
-    });
-
-    let mut result = Vec::with_capacity(grid_rows.len());
-    for row_indices in grid_rows {
-        let mut row_cells = Vec::with_capacity(row_indices.len());
-        for idx in row_indices {
-            let py_obj = &cell_data[idx].1;
-            let meta = &cell_metadata[idx];
-            let bound_obj = py_obj.bind(py);
-            if let Ok(dict) = bound_obj.downcast::<PyDict>() {
-                dict.set_item("row", meta.row)?;
-                dict.set_item("col", meta.col)?;
-                dict.set_item("rowspan", meta.rowspan)?;
-                dict.set_item("colspan", meta.colspan)?;
-            }
-            row_cells.push(py_obj.clone_ref(py));
+pub fn reconstruct_table_grid(py: Python<'_>, cells: Vec<Bound<'_, PyAny>>, tolerance: f64) -> PyResult<Vec<Vec<Py<PyAny>>>> {
+    let tol = if tolerance > 0.0 { tolerance } else { 3.0 };
+    let boxes: Vec<BBox> = cells.iter().map(extract).collect();
+    let (rows, meta) = py.detach(|| grid(&boxes, tol));
+    for (obj, (row, col, rowspan, colspan)) in cells.iter().zip(meta) {
+        if let Ok(d) = obj.cast::<PyDict>() {
+            d.set_item("row", row)?;
+            d.set_item("col", col)?;
+            d.set_item("rowspan", rowspan)?;
+            d.set_item("colspan", colspan)?;
         }
-        result.push(row_cells);
     }
-
-    Ok(result)
+    Ok(rows.into_iter().map(|r| r.into_iter().map(|i| cells[i].clone().unbind()).collect()).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_bounding_box_dimensions() {
-        let bbox = BoundingBox::new(10.0, 20.0, 110.0, 120.0);
-        assert_eq!(bbox.width(), 100.0);
-        assert_eq!(bbox.height(), 100.0);
+    fn three_columns() -> Vec<BBox> {
+        let mut v = Vec::new();
+        for r in 0..3 {
+            for c in 0..3 {
+                let (x, y) = (40.0 + c as f64 * 180.0, 100.0 + r as f64 * 20.0);
+                v.push(BBox::new(x, y, x + 160.0, y + 12.0));
+            }
+        }
+        v
     }
 
     #[test]
-    fn test_snap_coordinates() {
-        let coords = vec![10.0, 10.5, 11.0, 50.0, 50.2, 100.0];
-        let snapped = snap_coordinates(&coords, 2.0);
-        assert_eq!(snapped.len(), 3);
-        assert!((snapped[0] - 10.5).abs() < 0.1);
-        assert!((snapped[1] - 50.1).abs() < 0.1);
-        assert!((snapped[2] - 100.0).abs() < 0.1);
+    fn three_columns_ltr_and_rtl() {
+        let v = three_columns();
+        assert_eq!(reading_order(&v, Some(600.0), false), vec![0, 3, 6, 1, 4, 7, 2, 5, 8]);
+        assert_eq!(reading_order(&v, Some(600.0), true), vec![2, 5, 8, 1, 4, 7, 0, 3, 6]);
+        assert_eq!(columns(&v, 600.0, false).len(), 3);
     }
 
     #[test]
-    fn test_closest_boundary() {
-        let boundaries = vec![0.0, 50.0, 100.0];
-        assert_eq!(closest_boundary(&boundaries, 5.0), 0);
-        assert_eq!(closest_boundary(&boundaries, 48.0), 1);
-        assert_eq!(closest_boundary(&boundaries, 95.0), 2);
+    fn spanning_title_and_footer() {
+        let mut v = three_columns();
+        v.push(BBox::new(40.0, 50.0, 560.0, 80.0));
+        v.push(BBox::new(40.0, 300.0, 560.0, 320.0));
+        assert_eq!(reading_order(&v, Some(600.0), false), vec![9, 0, 3, 6, 1, 4, 7, 2, 5, 8, 10]);
+        assert_eq!(columns(&v, 600.0, false).len(), 3);
     }
 
     #[test]
-    fn test_detect_columns_single_column() {
-        let blocks = vec![
-            TextBlock { bbox: BoundingBox::new(50.0, 100.0, 500.0, 120.0), text: "Full width title".into(), original_index: 0 },
-            TextBlock { bbox: BoundingBox::new(50.0, 130.0, 500.0, 150.0), text: "Full width para".into(), original_index: 1 },
-        ];
-        let columns = detect_columns_internal(&blocks, 600.0);
-        assert_eq!(columns.len(), 1);
-        assert_eq!(columns[0], vec![0, 1]);
+    fn single_column() {
+        let v = vec![BBox::new(50.0, 130.0, 500.0, 150.0), BBox::new(50.0, 100.0, 500.0, 120.0)];
+        assert_eq!(reading_order(&v, None, false), vec![1, 0]);
+        assert_eq!(columns(&v, 600.0, false).len(), 1);
     }
 
     #[test]
-    fn test_detect_columns_two_columns() {
-        let blocks = vec![
-            TextBlock { bbox: BoundingBox::new(320.0, 100.0, 550.0, 120.0), text: "Col 2 top".into(), original_index: 0 },
-            TextBlock { bbox: BoundingBox::new(50.0, 100.0, 280.0, 120.0), text: "Col 1 top".into(), original_index: 1 },
-            TextBlock { bbox: BoundingBox::new(50.0, 130.0, 280.0, 150.0), text: "Col 1 bottom".into(), original_index: 2 },
-            TextBlock { bbox: BoundingBox::new(320.0, 130.0, 550.0, 150.0), text: "Col 2 bottom".into(), original_index: 3 },
-        ];
-        let columns = detect_columns_internal(&blocks, 600.0);
-        assert_eq!(columns.len(), 2);
-        assert_eq!(columns[0], vec![1, 2]); // Left column in reading order
-        assert_eq!(columns[1], vec![0, 3]); // Right column in reading order
-    }
-
-    #[test]
-    fn test_sort_reading_order_indices() {
-        let blocks = vec![
-            TextBlock { bbox: BoundingBox::new(320.0, 100.0, 550.0, 120.0), text: "Col 2 top".into(), original_index: 0 },
-            TextBlock { bbox: BoundingBox::new(50.0, 100.0, 280.0, 120.0), text: "Col 1 top".into(), original_index: 1 },
-        ];
-        let indices = sort_reading_order_indices(&blocks, 600.0);
-        assert_eq!(indices, vec![1, 0]);
+    fn table_grid() {
+        let (rows, meta) = grid(&[BBox::new(0.0, 0.0, 100.0, 10.0), BBox::new(50.5, 11.0, 100.0, 20.0), BBox::new(0.0, 10.5, 50.0, 20.0)], 2.0);
+        assert_eq!(rows, vec![vec![0], vec![2, 1]]);
+        assert_eq!(meta[0], (0, 0, 1, 2));
     }
 }

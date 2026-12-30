@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from metrics import detect_junk_paragraphs, paragraph_stats, word_recall
+from pdf_to_epub.metrics import detect_junk_paragraphs, paragraph_stats, word_recall
 
 
 def test_paragraph_stats_detect_fragmentation():

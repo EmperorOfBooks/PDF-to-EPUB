@@ -6,7 +6,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from epubcheck_harvester import ensure_epubcheck as harvest_epubcheck
+from pdf_to_epub.epubcheck import ensure_epubcheck as harvest_epubcheck
 
 ROOT = Path(__file__).resolve().parent
 TEST_DIR = ROOT / 'test_batch'
@@ -38,17 +38,17 @@ def run_case(name: str, pdf_path: Path) -> None:
     epub_path = TEST_DIR / f'{name}.epub'
     result = subprocess.run([
         sys.executable,
-        str(ROOT / 'main.py'),
+        '-m', 'pdf_to_epub',
         '--input', str(pdf_path),
         '--output', str(epub_path),
     ], cwd=str(ROOT), capture_output=True, text=True)
-    print(f'[{name}] main.py rc={result.returncode}')
+    print(f'[{name}] pdf-to-epub rc={result.returncode}')
     if result.stdout:
         print(result.stdout.strip())
     if result.stderr:
         print(result.stderr.strip())
     if result.returncode != 0:
-        raise RuntimeError(f'[{name}] main.py failed')
+        raise RuntimeError(f'[{name}] pdf-to-epub failed')
 
     check = subprocess.run(ensure_epubcheck() + [str(epub_path)], cwd=str(ROOT), capture_output=True, text=True)
     print(f'[{name}] epubcheck rc={check.returncode}')

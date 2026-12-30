@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from epubcheck_harvester import ensure_epubcheck as harvest_epubcheck
+from pdf_to_epub.epubcheck import ensure_epubcheck as harvest_epubcheck
 
 ROOT = Path(__file__).resolve().parent
 
@@ -30,7 +30,6 @@ def resolve_input_pdf() -> Path:
 
 INPUT_PDF = resolve_input_pdf()
 OUTPUT_EPUB = ROOT / "qa_generated.epub"
-TARGET_GENERATOR = ROOT / "epub_builder.py"
 MAX_ROUNDS = 6
 XHTML_NS = {"xhtml": "http://www.w3.org/1999/xhtml"}
 
@@ -58,7 +57,7 @@ def ensure_playwright():
 
 
 def build_epub():
-    return run_cmd([sys.executable, str(ROOT / "main.py"), "--input", str(INPUT_PDF), "--output", str(OUTPUT_EPUB)], cwd=ROOT)
+    return run_cmd([sys.executable, "-m", "pdf_to_epub", "--input", str(INPUT_PDF), "--output", str(OUTPUT_EPUB)], cwd=ROOT)
 
 
 def parse_epubcheck(log):
@@ -95,9 +94,8 @@ def looks_like_junk(text):
         return False
     if re.fullmatch(r"(?:\*{3,}|~{3,}|-{3,})", compact):
         return False
-    if re.search(r"[A-Za-z]", compact):
-        return False
-    return len(compact) <= 6 or bool(re.fullmatch(r"[\W\d_]+", compact))
+    # Numbers and non-Latin text are legitimate content.
+    return len(compact) > 3 and not any(ch.isalnum() for ch in compact)
 
 
 def inspect_rendered_content(extracted_dir):

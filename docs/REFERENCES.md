@@ -4,19 +4,19 @@ This project reviewed the reference systems proposed in the task and adopted or 
 
 ## Adopted design patterns
 
-### pypdfium2 / ebooklib
+### pypdfium2
 - Adopted: yes
 - Why: pypdfium2 wraps Google's permissively-licensed PDFium engine, avoiding the AGPL/commercial dual-licensing obligations the project previously carried with PyMuPDF, while still providing direct PDF text and image extraction suitable for a self-contained Windows/Python workflow.
-- License note: pypdfium2 is Apache-2.0 OR BSD-3-Clause (the bundled PDFium library is itself BSD-3-Clause/Apache-2.0 dual-licensed). ebooklib remains AGPL-3.0-or-later for the EPUB packaging step; that obligation is unchanged by this migration.
+- License note: pypdfium2 is Apache-2.0 OR BSD-3-Clause (the bundled PDFium library is itself BSD-3-Clause/Apache-2.0 dual-licensed). EPUB packaging is implemented in this repository, so ebooklib is no longer a dependency.
 
 ### Rust Native Extension (pdf_to_epub_core via PyO3 & Maturin)
 - Adopted: yes
-- Why: Provides high-performance spatial geometry, multi-column reading-order sorting, and table cell coordinate grid reconstruction. Rayon parallelism accelerates explicit multi-page batches while releasing the Python GIL (`py.allow_threads`). Safe OCF archive packaging runs uncompressed mimetype writes directly in Rust with path traversal validation.
-- Dependencies: PyO3 (0.23, Apache-2.0 OR MIT), Rayon (1.10, Apache-2.0 OR MIT), zip (2.2, MIT), regex (1.11, Apache-2.0 OR MIT).
+- Why: Provides high-performance spatial geometry, multi-column reading-order sorting, and table cell coordinate grid reconstruction. Rayon parallelism accelerates explicit multi-page batches while releasing the Python GIL (`py.detach`). Zip defense for input and output and OCF archive packaging also run in Rust.
+- Dependencies: PyO3 (0.29, Apache-2.0 OR MIT), Rayon (1.10, Apache-2.0 OR MIT), zip (9, MIT).
 
 ### Security-Hardened Archive & Parser Architecture
 - Adopted: yes
-- Why: Comprehensive defense against Zip Slip directory traversal (`archive_security.py`), decompression bombs (250 MB total / 50 MB entry / 100:1 ratio caps with bounded 64 KB chunk reads), defused XML parsing (`defusedxml` blocking XXE and entity expansion), safe subprocess execution (`shell=False`, list arguments, UUID4 filenames in temp directories, timeouts), and ReDoS hardening on text assembly regexes.
+- Why: Comprehensive defense against Zip Slip directory traversal (`src/archive.rs`), decompression bombs (250 MB total / 50 MB entry / 100:1 ratio caps with bounded 64 KB chunk reads), hardened lxml parsing that refuses DOCTYPE and entity declarations, safe subprocess execution (`shell=False`, list arguments, UUID4 filenames in temp directories, timeouts), and ReDoS hardening on text assembly regexes.
 
 ### EPUB3 semantics and accessibility-oriented packaging
 - Adopted: yes
@@ -24,7 +24,7 @@ This project reviewed the reference systems proposed in the task and adopted or 
 
 ### Multi-column text reconstruction heuristics
 - Adopted: yes
-- Why: The project reconstructs column boundaries and reading order signals from per-character geometry returned by `pypdfium2`'s text page API and sorts them efficiently via Rust topological sort routines with Rayon concurrency.
+- Why: The project reconstructs column boundaries and reading order signals from per-character geometry returned by `pypdfium2`'s text page API and sorts them in Rust with gutter-based column detection and Rayon concurrency.
 
 ## Studied but not adopted
 
@@ -40,8 +40,8 @@ This project reviewed the reference systems proposed in the task and adopted or 
 
 ### AI-powered academic converters
 - Capability reviewed: formula/code handling, TOC repair, multilingual support.
-- Status: not enabled by default.
-- Reason for skip: requires external LLM or cloud infrastructure and would need explicit opt-in to respect privacy and offline configuration requirements.
+- Status: not adopted.
+- Reason for skip: conversion is strictly local and uses no hosted LLM or cloud infrastructure.
 
 ## Open-source references reviewed for approach
 
@@ -55,4 +55,4 @@ This project reviewed the reference systems proposed in the task and adopted or 
 
 ## License note
 
-The project is licensed under the EmperorOfBooks Source-Available and Provenance License (Version 1.0). Third-party dependencies include pypdfium2 (Apache-2.0 OR BSD-3-Clause), ebooklib (AGPL-3.0-or-later), and Rust crates (PyO3, Rayon, Zip, Regex). See `LICENSE.md`, `NOTICE.md`, and `licenses/` for complete terms and third-party inventory.
+The project is licensed under the EmperorOfBooks Source-Available and Provenance License (Version 1.0). Third-party dependencies include pypdfium2 (Apache-2.0 OR BSD-3-Clause), and Rust crates (PyO3, Rayon, Zip). See `LICENSE.md`, `NOTICE.md`, and `licenses/` for complete terms and third-party inventory.

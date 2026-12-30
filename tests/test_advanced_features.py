@@ -3,23 +3,21 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
-import sys
 import tempfile
 import zipfile
 
 from PIL import Image
 import pytest
 
-from builder import EpubBuilder
-from cleaner import ChapterContent, CleanedDocument, FlowNoteUnit, FlowTableUnit, FlowTextUnit, PdfCleaner
-from cover import COVER_IMAGE, TITLE_PAGE, CoverInfo, PageVisualStats, TitlePage, classify_page_metrics, detect_cover, render_cover_jpeg
-from epubcheck_harvester import select_epubcheck_asset
-from extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, SpanData, TextBlockData
-from inline import (
+from pdf_to_epub.builder import EpubBuilder
+from pdf_to_epub.cleaner import ChapterContent, CleanedDocument, FlowNoteUnit, FlowTableUnit, FlowTextUnit, PdfCleaner
+from pdf_to_epub.cover import COVER_IMAGE, TITLE_PAGE, CoverInfo, PageVisualStats, TitlePage, classify_page_metrics, detect_cover, render_cover_jpeg
+from fixtures import jpeg_bytes
+from pdf_to_epub import epubcheck
+from pdf_to_epub.errors import EpubCheckError, RecallGateError
+from pdf_to_epub.extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, SpanData, TextBlockData
+from pdf_to_epub.inline import (
     EM_CLOSE,
     EM_OPEN,
     NOTE_CLOSE,
@@ -32,9 +30,9 @@ from inline import (
     SUP_CLOSE,
     SUP_OPEN,
 )
-from pipeline import ConversionPipeline, needs_ocr, route_pages
-from telemetry import ConversionStats, build_report, validate_report
-from tables import detect_whitespace_tables
+from pdf_to_epub.pipeline import ConversionPipeline, needs_ocr, route_pages
+from pdf_to_epub.telemetry import ConversionStats, build_report, validate_report
+from pdf_to_epub.tables import detect_whitespace_tables
 
 
 def _block(text: str, bbox, size: float = 12.0, *, markup: str | None = None, supers: tuple[str, ...] = ()):
@@ -135,9 +133,9 @@ def test_footnote_markup_has_bidirectional_epub_links():
     chapter = ChapterContent("Notes", tuple(units))
     html_item, _ = EpubBuilder("notes.epub")._build_chapter(1, chapter)
     content = html_item.content.decode()
-    assert '<a href="#fn1" id="fnref1" epub:type="noteref">1</a>' in content
-    assert '<aside id="fn1" epub:type="footnote" role="note">' in content
-    assert '<a href="#fnref1">1.</a>' in content
+    assert '<a href="#fn1" id="fnref1" epub:type="noteref" role="doc-noteref">1</a>' in content
+    assert '<aside id="fn1" epub:type="footnote" role="doc-footnote">' in content
+    assert '<a href="#fnref1" epub:type="backlink" role="doc-backlink">1.</a>' in content
 
 
 def test_table_emits_structured_xhtml():
@@ -147,6 +145,7 @@ def test_table_emits_structured_xhtml():
         page_number=1,
         rows=(("Name", "Value"), ("alpha", "1")),
         bbox=(0, 0, 100, 40),
+        has_header_row=True,
     )
     chapter = ChapterContent("Table", (table,))
     html_item, _ = EpubBuilder("table.epub")._build_chapter(1, chapter)
@@ -301,7 +300,7 @@ def test_report_schema_and_deterministic_epub_bytes():
 
 
 def test_conversion_pipeline_writes_report_next_to_epub(monkeypatch):
-    import pipeline
+    from pdf_to_epub import pipeline as pipeline
 
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -311,7 +310,7 @@ def test_conversion_pipeline_writes_report_next_to_epub(monkeypatch):
         page = PageData(1, 612, 792, (_block(text, (72, 80, 500, 100)),), (), raw_text=text)
 
         class FakeExtractor:
-            def __init__(self, _path, require_text=True):
+            def __init__(self, _path, require_text=True, password=None):
                 pass
 
             def extract(self):
@@ -329,97 +328,40 @@ def test_conversion_pipeline_writes_report_next_to_epub(monkeypatch):
 
 
 def test_cli_returns_failure_when_recall_is_below_gate(monkeypatch, tmp_path, capsys):
-    import main
+    from pdf_to_epub import cli
 
     input_path = tmp_path / "input.pdf"
     input_path.write_bytes(b"test")
-    output_path = tmp_path / "output.epub"
-    report_path = output_path.with_suffix(".report.json")
-    report_path.write_text(
-        json.dumps({"words": {"recall": 0.97, "recall_threshold": 0.98, "recall_passed": False}}),
-        encoding="utf-8",
-    )
 
-    class FakePipeline:
-        def __init__(self, **kwargs):
-            pass
+    def fail(self):
+        raise RecallGateError(0.97, 0.98)
 
-        def run(self):
-            return output_path
-
-    monkeypatch.setattr(main, "ConversionPipeline", FakePipeline)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["main.py", "--input", str(input_path), "--output", str(output_path)],
-    )
-    assert main.main() == 1
+    monkeypatch.setattr(ConversionPipeline, "run", fail)
+    assert cli.main(["--input", str(input_path), "--output", str(tmp_path / "output.epub")]) == 3
     assert "below the required" in capsys.readouterr().err
 
 
-def test_epubcheck_asset_selector_ignores_unrelated_first_release_asset():
-    selected = select_epubcheck_asset(
-        [
-            {"name": "checksums.txt", "browser_download_url": "https://invalid/checksums.txt"},
-            {"name": "epubcheck-5.3.0.zip", "browser_download_url": "https://invalid/epubcheck.zip"},
-        ]
-    )
-    assert selected["name"] == "epubcheck-5.3.0.zip"
+def test_epubcheck_download_is_pinned_and_checksummed(monkeypatch, tmp_path):
+    assert "latest" not in epubcheck.EPUBCHECK_URL and epubcheck.EPUBCHECK_VERSION in epubcheck.EPUBCHECK_URL
+    monkeypatch.setattr(epubcheck.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b"tampered"))
+    with pytest.raises(EpubCheckError, match="checksum"):
+        epubcheck.ensure_epubcheck(tmp_path)
+    assert not list(tmp_path.rglob("*.jar"))
 
 
-def test_accessible_feature_epub_passes_epubcheck_when_available():
-    configured_jar = os.environ.get("EPUBCHECK_JAR")
-    jar = Path(configured_jar) if configured_jar else next(Path("epubcheck").rglob("epubcheck.jar"), None)
-    if jar is None or not jar.exists() or shutil.which("java") is None:
-        pytest.skip("EPUBCheck jar and Java are required for package validation")
-    cover_buffer = io.BytesIO()
-    Image.new("RGB", (160, 256), "navy").save(cover_buffer, format="JPEG")
-    reference = f"{NOTE_OPEN}1{NOTE_MID}1{NOTE_CLOSE}"
-    document = CleanedDocument(
-        chapters=(
-            ChapterContent(
-                "Notes and tables",
-                (
-                    FlowTextUnit("paragraph", f"A sentence with note {reference}.", 20, 1, 12, 0),
-                    FlowTableUnit("table", 40, 1, (("Column",), ("Value",))),
-                    FlowNoteUnit("note", 1, "1", "An accessible linked note.", 1),
-                ),
-            ),
-        ),
-        cover=CoverInfo(COVER_IMAGE, 0.99, 1, jpeg=cover_buffer.getvalue(), width=160, height=256),
-        title_page=TitlePage(2, "Book Title", "Subtitle", ("An Author",), ("Example Press 2024",)),
-    )
-    with tempfile.TemporaryDirectory() as temporary:
-        epub_path = Path(temporary) / "accessible.epub"
-        EpubBuilder(epub_path, "Book Title").build(document)
-        result = subprocess.run(
-            [shutil.which("java") or "java", "-jar", str(jar), str(epub_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
-    assert "No errors or warnings detected" in output
-
-
-def test_epub_has_no_cover_page_or_cover_image():
+def test_epub_packages_cover_image_outside_spine(tmp_path):
     document = CleanedDocument(
         chapters=(ChapterContent("One", (FlowTextUnit("paragraph", "Body text.", 20, 1, 12, 0),)),),
-        cover=CoverInfo(COVER_IMAGE, 0.99, 1, jpeg=b"not-used", width=160, height=256),
-        title_page=TitlePage(2, "Book Title", "", ("An Author",), ()),
+        cover=CoverInfo(COVER_IMAGE, 0.99, 1, jpeg=jpeg_bytes(), width=120, height=160),
     )
-    with tempfile.TemporaryDirectory() as temporary:
-        epub_path = Path(temporary) / "nocover.epub"
-        EpubBuilder(epub_path, "Book Title").build(document)
-        with zipfile.ZipFile(epub_path) as archive:
-            names = archive.namelist()
-            opf = archive.read("EPUB/content.opf").decode()
-            nav = archive.read("EPUB/nav.xhtml").decode()
+    epub_path = tmp_path / "cover.epub"
+    EpubBuilder(epub_path, "Book Title").build(document)
+    with zipfile.ZipFile(epub_path) as archive:
+        assert "EPUB/images/cover.jpg" in archive.namelist()
+        opf = archive.read("EPUB/content.opf").decode()
+    assert 'href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"' in opf
+    assert "cover" not in opf.split("<spine")[1]
 
-    assert not any("cover" in name for name in names)
-    assert "cover" not in opf
-    assert 'epub:type="cover"' not in nav
 
 def test_metadata_ncx_landmarks_and_css(tmp_path):
     page = TitlePage(
@@ -434,7 +376,7 @@ def test_metadata_ncx_landmarks_and_css(tmp_path):
         ChapterContent(title="Prologue", items=(FlowTextUnit(kind="paragraph", text="y", y=0.0, page_number=1, font_size=12.0, bold_ratio=0.0),)),
     ]
     out = tmp_path / "b.epub"
-    EpubBuilder(out, title="Book").build(CleanedDocument(chapters=tuple(chapters), title_page=page))
+    EpubBuilder(out).build(CleanedDocument(chapters=tuple(chapters), title_page=page))
     with zipfile.ZipFile(out) as z:
         assert z.namelist()[0] == "mimetype"
         assert z.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
@@ -443,8 +385,8 @@ def test_metadata_ncx_landmarks_and_css(tmp_path):
         css = z.read("EPUB/styles/book.css").decode()
         assert "toc.ncx" in z.namelist() or "EPUB/toc.ncx" in z.namelist()
     assert "<dc:title>The Song: The Dawn</dc:title>" in opf
-    assert "<dc:creator>Jane Doe</dc:creator>" in opf
+    assert '<dc:creator id="creator">Jane Doe</dc:creator>' in opf
     assert "<dc:publisher>Acme Publishing</dc:publisher>" in opf
-    assert 'spine toc="ncx"' in opf and "cover-image" not in opf
+    assert 'spine toc="ncx"' in opf and 'properties="cover-image"' in opf
     assert 'epub:type="bodymatter" href="text/chapter_2.xhtml"' in nav
     assert "font-family: serif;" in css and "margin: 5%" not in css and "#fff" not in css
