@@ -1,186 +1,124 @@
 # PDF and Office to EPUB Converter
 
-A high-performance, security-hardened document conversion engine that transforms PDF, DOCX, ODT, RTF, and DOC documents into accessible, reflowable EPUB3 publications. Accelerated with a native Rust core (`pdf_to_epub_core`) using PyO3 and Rayon, and engineered for IngramSpark and W3C EPUBCheck compliance.
+`pdf-to-epub` converts PDF, DOCX, ODT, RTF and DOC files into accessible, reflowable EPUB 3.
 
----
+**Conversion and OCR run entirely on your machine. No API key, account, hosted OCR, LLM or conversion service is used**, and documents and page images are never uploaded. The only network access in the converter is the optional one-time download of the pinned EPUBCheck release from GitHub.
 
-## Architecture & Staged Pipeline
+## Installation
 
-The conversion pipeline operates across five deterministic stages:
+You need Python 3.10 or newer and a Rust toolchain (1.89 or newer). Installing builds the Rust core with maturin.
 
-```
-[ Input Document ]
-        │
-        ▼ (Stage 1)
-[ Ingestion & Archive Defense ] ── Safe zip parsing, defused XML, pypdfium2 extraction
-        │
-        ▼ (Stage 2)
-[ Spatial Layout & Rust Core ]  ── Multi-column sorting, GIL-released native geometry, table grid
-        │
-        ▼ (Stage 3)
-[ Content Cleaning & Semantics ] ── Heading detection, boilerplate filtering, footnote linking
-        │
-        ▼ (Stage 4)
-[ EPUB3 Generation & Styling ]  ── Semantic HTML5, CSS typography, ARIA landmarks, NCX/Nav
-        │
-        ▼ (Stage 5)
-[ Deterministic Packaging ]     ── Uncompressed mimetype, safe OCF archive, audit report
-        │
-        ▼
-[ Validated EPUB3 Output ]
-```
-
-1. **Ingestion & Archive Defense**: Extracts text spans, native bitmaps, vector illustrations, and layout geometry from PDF documents via `pypdfium2`, or routes office formats (`.docx`, `.odt`, `.rtf`, `.doc`) through semantic OOXML parsers, Pandoc, and LibreOffice. DOCX archives are validated for Zip Slip and decompression bombs before parsing; ODT and RTF inputs are delegated to Pandoc.
-2. **Spatial Layout & Rust Acceleration**: High-performance multi-column detection, topological reading order sorting, and table cell coordinate grid snapping executed in Rust via `pdf_to_epub_core`. Heavy geometry computations run across CPU threads via Rayon with the Python GIL released (`py.allow_threads`).
-3. **Content Cleaning & Semantics**: Normalizes text encodings with `ftfy`, resolves discretionary hyphenation with `pyphen`, filters repeating running headers/footers, pairs footnotes and note references, detects chapter structures, and preserves verse/poetry formatting.
-4. **Accessible EPUB3 Semantic Assembly**: Emits clean HTML5 with ARIA roles (`role="doc-chapter"`, `role="doc-toc"`, `role="doc-pagebreak"`), landmark navigation (`epub:type="landmarks"`), NCX backward compatibility (`toc.ncx`), and responsive, book-grade CSS typography.
-5. **Deterministic Packaging & Validation**: Writes uncompressed `mimetype` first-entry archives according to the IDPF Open Container Format (OCF), verified against W3C EPUBCheck standards. Generates comprehensive `report.json` telemetry detailing word recall, dropped regions, and layout branches.
-
----
-
-## Key Modules
-
-| Module | Language | Description |
-| :--- | :--- | :--- |
-| `src/` (`pdf_to_epub_core`) | Rust | Native extension for spatial reading order, Rayon parallel layout analysis, table grid reconstruction, and safe OCF packaging. |
-| `pdf_to_epub/` | Python | Package namespace hosting CLI entrypoint (`cli.py`) and type stubs (`pdf_to_epub_core.pyi`). |
-| [`rust_bridge.py`](rust_bridge.py) | Python | Bridge module routing layout operations to Rust with type-annotated pure-Python fallbacks. |
-| [`archive_security.py`](archive_security.py) | Python | Zip Slip prevention, path canonicalization, and decompression bomb defense (size and ratio limits). |
-| [`extractor.py`](extractor.py) | Python | PDF extraction layer parsing text spans, fonts, bounding boxes, and images with `pypdfium2`. |
-| [`cleaner.py`](cleaner.py) | Python | Pipeline cleaner normalizing text, detecting chapter breaks, isolating verse, and pairing notes. |
-| [`builder.py`](builder.py) | Python | Accessible EPUB3 builder generating package manifests, navigation documents, stylesheets, and XHTML chapters. |
-| [`layout.py`](layout.py) | Python | Geometry heuristics, XY-cut spatial analysis, and margin artifact detection. |
-| [`office_extractor.py`](office_extractor.py) | Python | OOXML/DOCX semantic parser and Pandoc/LibreOffice office format ingestion with defused XML. |
-| [`cover.py`](cover.py) | Python | Graphic cover and typographical title page classification and PDFium rendering. |
-| [`ocr.py`](ocr.py) | Python | Optional OCR fallback adapter for scanned pages (RapidOCR or Tesseract) with isolated subprocess execution. |
-| [`telemetry.py`](telemetry.py) | Python | Conversion auditing, word recall gates, dropped content accounting, and sanitized execution metrics. |
-| [`pipeline.py`](pipeline.py) | Python | End-to-end pipeline orchestrator managing ingestion, cleaning, building, and reporting. |
-| [`main.py`](main.py) | Python | Command-line interface and entrypoint. |
-
----
-
-## Security Hardening
-
-- **Decompression Bomb Defense**: Enforces strict caps on uncompressed data (250 MB total archive limit, 50 MB per individual entry, and maximum 100:1 compression ratio). Streams are read in bounded 64 KB chunks to protect against deceptive archive headers.
-- **Zip Slip Prevention**: Canonicalizes all archive entry paths, rejecting directory traversal attempts (`..`), absolute paths, and drive-letter prefixes before extraction or packaging.
-- **XML Parsing Hardening**: Enforces safe XML handling with `defusedxml.defuse_stdlib()`, preventing external entity expansion (XXE), billion laughs attacks, DTD retrieval, and external schema access.
-- **Subprocess Sanitization**: Direct invocations of Tesseract, LibreOffice, and Java/EPUBCheck use `shell=False`, argument lists, UUID4-generated filenames in isolated temporary directories, and strict timeouts. Pandoc conversion is delegated through `pypandoc` and is not covered by these guarantees.
-- **ReDoS Protection**: Audited regular expressions with bounded repetitions and line-by-line processing prevent catastrophic backtracking on hostile or malformed input text.
-- **Telemetry Sanitization**: Strips local usernames and directory paths from emitted `report.json` telemetry to ensure safe audit log distribution.
-
----
-
-## Installation & Setup
-
-### Prerequisites
-- Python 3.10 or newer
-- Rust toolchain (Cargo and rustc, edition 2021) for compiling native extensions
-- *(Optional)* Java JRE 8+ for running EPUBCheck
-- *(Optional)* Tesseract OCR or LibreOffice for scanned PDFs or legacy `.doc` files
-
-### Install Dependencies
-```bash
-# Clone the repository
-git clone https://github.com/EmperorOfBooks/PDF-to-EPUB.git
-cd PDF-to-EPUB
-
-# Install Python requirements
-pip install -r requirements.txt
-
-# Compile and install the Rust native extension
-maturin develop
-```
-
-Or install the package directly:
 ```bash
 pip install .
+# for development
+pip install -e ".[dev]"
 ```
 
----
+A digital PDF or a DOCX converts with only the dependencies installed by this command.
 
-## Usage
+## Command line
 
-### Command-Line Interface
-
-Convert a document using the CLI script:
 ```bash
-# Using the installed script entrypoint
-pdf-to-epub --input "manuscript.pdf" --output "book.epub"
-
-# Or running directly via Python
-python main.py --input "manuscript.pdf" --output "book.epub"
+pdf-to-epub --input book.pdf --output book.epub
+python -m pdf_to_epub -i manuscript.docx --author "Jane Doe" --language en --isbn 9783161484100 --publisher "Acme Press"
 ```
 
-Office documents are converted directly:
-```bash
-pdf-to-epub --input "document.docx" --output "document.epub"
-pdf-to-epub --input "draft.odt" --output "draft.epub"
-```
+| Flag | Meaning |
+| --- | --- |
+| `-i`, `--input` | Source file, or a directory whose supported files are converted in batch. |
+| `-o`, `--output` | Output `.epub` file or directory. Defaults to a file next to the input. |
+| `--report` | Path of the JSON report. Defaults to `<output stem>.report.json`. |
+| `--summary` | Also write a short text summary (`*.summary.txt`) next to the report. |
+| `--title` | Book title. Defaults to the document metadata, then a detected title page, then the file name. |
+| `--author` | Author. Defaults to the document metadata, then a detected title page. |
+| `--language` | BCP 47 tag such as `de` or `pt-BR`. Defaults to the document metadata, then a local guess, then `en`. |
+| `--isbn` | ISBN-10 or ISBN-13. The checksum is validated. |
+| `--publisher` | Publisher. |
+| `--password [PASSWORD]` | Password for an encrypted PDF. Without a value you are prompted, which keeps it out of shell history. |
+| `--cover` | Image file to use as the cover. |
+| `--colophon`, `--no-colophon` | Append or omit a colophon page. Omitted by default. |
+| `--ocr-heuristics` | Extra cleanup for OCR-derived text, such as repairing `Chapter &` and dropping repeated-character noise. |
+| `--epubcheck` | Validate the result with EPUBCheck before writing it. Requires Java. |
 
-Generate a conversion audit report:
-```bash
-pdf-to-epub --input "book.pdf" --output "book.epub" --report "book.audit.json"
-```
+In batch mode `--title`, `--isbn` and `--report` are refused because they describe a single book.
 
-Append a generated colophon with conversion metadata:
-```bash
-pdf-to-epub --input "book.pdf" --output "book.epub" --include-colophon
-```
+Exit codes: `0` success, `1` general failure or invalid input, `2` no usable text or office import failure, `3` recall gate failure, `4` archive security failure, `5` encrypted PDF, `6` EPUBCheck failure.
 
-Enable extra heuristics tuned for OCR-derived documents:
-```bash
-pdf-to-epub --input "scanned_doc.pdf" --output "scanned_doc.epub" --ocr-heuristics
-```
-
-### Python API
+## Python API
 
 ```python
-from pathlib import Path
-from pipeline import ConversionPipeline
+from pdf_to_epub import ConversionPipeline, RecallGateError, convert
 
-# Run conversion
-output_path = ConversionPipeline(
-    input_path=Path("manuscript.pdf"),
-    output_path=Path("book.epub"),
-    title="My Book Title",
-    include_colophon=False,
-).run()
+convert("book.pdf", "book.epub", title="My Book", language="en")
 
-print(f"EPUB created at {output_path}")
+pipeline = ConversionPipeline("book.pdf", "book.epub", author="Jane Doe", include_colophon=True, epubcheck=True)
+try:
+    pipeline.run()
+except RecallGateError as error:
+    print(error.recall, pipeline.report)
 ```
 
-Direct access to Rust acceleration:
-```python
-from rust_bridge import is_rust_available, sort_reading_order, reconstruct_table_grid
+`ConversionPipeline` accepts `input_path`, `output_path`, `report_path`, `title`, `author`, `language`, `isbn`, `publisher`, `password`, `cover`, `include_colophon`, `ocr_heuristics`, `epubcheck`, `summary` and an optional `ocr_engine`. `run()` raises a subclass of `ConversionError`. `execute()` returns an outcome with the same exit code the CLI uses.
 
-print(f"Rust native core loaded: {is_rust_available()}")
+## Optional local tools
 
-# Sort page blocks into reading order
-blocks = [
-    {"bbox": (320.0, 100.0, 550.0, 120.0), "text": "Right column header"},
-    {"bbox": (50.0, 100.0, 280.0, 120.0), "text": "Left column header"},
-]
-ordered = sort_reading_order(blocks, page_width=600.0)
-```
+| Tool | Used for | When absent |
+| --- | --- | --- |
+| LibreOffice (`soffice`) | DOC, ODT and RTF import | DOC fails with an error. ODT and RTF use Pandoc. |
+| Pandoc | ODT and RTF import when LibreOffice is absent | ODT and RTF fail with an error if LibreOffice is also absent. |
+| Tesseract or `rapidocr-onnxruntime` | OCR of scanned PDF pages | A warning is issued and conversion continues with the digital text. A PDF with no text at all fails. |
+| Java | EPUBCheck | `--epubcheck` fails with an error. |
 
----
+LibreOffice is preferred for ODT and RTF because it keeps table headers and footnotes that some Pandoc readers drop. Both tools run as ordinary local processes with your user's permissions. They are **not sandboxed**. They are started without a shell, on a copy with a random name in a temporary directory, with a 120 second timeout.
 
-## Verification & Testing
+EPUBCheck 5.4.0 is downloaded once into your cache directory and its SHA-256 is verified. Set `EPUBCHECK_JAR` to use a jar you already have.
 
-Run the full automated test suite:
+## What the output contains
+
+- A cover image marked `properties="cover-image"`. A graphic cover found at the start of a PDF is rendered to a 1600×2560 JPEG and left out of the reading order. Otherwise an SVG cover is generated from the title and author. The cover is declared in the package metadata and has no page of its own in the spine.
+- `h1`–`h3` headings, a nav document, an NCX, landmarks and a page list. Source pages are marked with `role="doc-pagebreak"`. Office documents get page markers from their recorded page breaks, or a single first-page marker when they have none.
+- Title, author, language, ISBN and publisher metadata, plus schema.org accessibility metadata. If any figure lacks a real description, the book does not claim that text alone is sufficient or that it has no hazards.
+- Footnotes and endnotes linked in both directions, including across files.
+- Images in PNG, JPEG, GIF or sanitized SVG. Other raster formats are converted to PNG, and unreadable images are skipped with a warning.
+
+The package follows the EPUB 3 conventions retailers such as IngramSpark expect. Check the retailer's current requirements, and supply a raster cover with `--cover` if a retailer asks for one.
+
+## How conversion works
+
+`ConversionPipeline` runs every stage for both the CLI and the API: format detection, archive checks, extraction, OCR, cleaning, building, the recall gate and optional EPUBCheck.
+
+- **Structure.** A PDF outline defines the chapters when one exists. Otherwise font size and multilingual chapter patterns do. The chosen language selects the preferred patterns and the local `pyphen` hyphenation dictionary. DOCX heading styles map to `h1`–`h3`.
+- **Reading order.** All pages are ordered in one call to the Rust core. Any number of columns separated by clear gutters is supported. Right-to-left order is used when the PDF direction setting, the script or the language calls for it.
+- **Page furniture.** Only repeated running headers and footers, and bare page numbers (digits or valid roman numerals) in the top or bottom 10% of the page, are removed. Short body lines such as `I`, `IV` or `1999` are kept.
+- **Figures.** A detected caption becomes the alt text. Without one, a short label is derived from the nearest heading, and that figure still counts as undescribed. Full-page scan backgrounds and logos repeated in the margins are dropped. Repeated content figures are kept each time.
+- **Links and tables.** PDF web links and internal links are kept when their targets survive. A table's first row is a header only when the source marks it as one or, for PDFs, when labels sit above numeric data.
+
+## Recall gate
+
+The converter compares the words in the source with the words in the packaged EPUB. Below 98% the conversion fails and no EPUB is written, though the report is. The gate covers office documents and text recovered by OCR. Pages left empty because no OCR engine was available add nothing to the count.
+
+Removed page furniture, the text of a detected cover page and noise removed by `--ocr-heuristics` stay in the denominator. They count as accounted for only when the cleaner recorded each removal, and the report lists those removals. `recall_raw` in the report shows the score without that credit. For ODT, RTF and DOC the source words are taken from the output of LibreOffice or Pandoc.
+
+Reports contain file names only, and home directories and the local user name are redacted.
+
+## Security
+
+Archive checks live in Rust (`src/archive.rs`) and apply to both DOCX/ODT input and EPUB output. They reject non-zip input, path traversal, symlinks, duplicate, overlapping and encrypted entries, more than 10,000 entries, entries over 50 MB, totals over 250 MB, and compression ratios over 100:1 for entries above 16 KiB. Extraction and packaging write nothing when a check fails. The same limits apply to the EPUB being produced.
+
+XML with a DOCTYPE or entity declaration is refused. Password-protected PDFs raise `EncryptedPdfError`, and passwords are not logged.
+
+## Development
 
 ```bash
-# Run Python unit and integration tests
+python -m pdf_to_epub.epubcheck epubcheck   # optional, enables the EPUBCheck tests
 pytest
-
-# Run Rust unit tests for geometry and archive algorithms
 cargo test
-
-# Run static type checking
 pyright
 ```
 
----
+GitHub Actions (`.github/workflows/ci.yml`) runs all three, including EPUBCheck on generated fixture books, and needs no secrets. `qa_loop.py` and `run_broad_validation.py` are manual scripts for checking your own or public sample PDFs. They are not part of the package or CI.
+
+Python code lives in `pdf_to_epub/` and Rust code in `src/`. If the extension is not built, for example when running straight from a checkout, pure-Python fallbacks with the same behavior are used.
 
 ## License & Provenance
 

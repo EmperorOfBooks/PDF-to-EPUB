@@ -300,7 +300,7 @@ class PdfCleaner:
         return [replace(c, items=tuple(items)) for c, items in zip(chapters, out)]
 
     @staticmethod
-    def _locate(entry: OutlineEntry, content: list[FlowUnit], cursor: int, page: PageData) -> tuple[int, bool]:
+    def _locate(entry: OutlineEntry, content: Sequence[FlowUnit], cursor: int, page: PageData) -> tuple[int, bool]:
         wanted = _key(entry.title)
         best: tuple[int, int] | None = None
         for index in range(cursor, len(content)):
@@ -312,7 +312,8 @@ class PdfCleaner:
                 continue
             if have == wanted:
                 return index, True
-            if best is None and min(len(have), len(wanted)) >= 3 and (wanted.startswith(have) or have.startswith(wanted) or wanted.endswith(have)):
+            if best is None and min(len(have), len(wanted)) >= 3 and (wanted.startswith(have) or have.startswith(wanted) or wanted.endswith(have)
+                                                 or (have.endswith(wanted) and len(have) - len(wanted) <= 6)):
                 best = (index, 1)
         if best is not None:
             return best[0], True

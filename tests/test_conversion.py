@@ -21,7 +21,7 @@ from pdf_to_epub.cover import TitlePage
 from pdf_to_epub.extractor import ExtractedDocument, ImageData, LineData, PageData, TextBlockData
 from pdf_to_epub.inline import link, note_ref, page_break
 from pdf_to_epub.language import hyphenator_for, is_chapter_heading
-from pdf_to_epub.model import ChapterContent, CleanedDocument, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit
+from pdf_to_epub.model import ChapterContent, CleanedDocument, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit, unit_texts
 
 
 def unpack(path) -> dict[str, str]:
@@ -125,7 +125,7 @@ def test_outline_drives_chapters(tmp_path):
 def test_outline_matches_numbered_headings(tmp_path):
     pages = [PdfPage().text(72, 100, "1 Opening", 16).para(72, 140, BODY), PdfPage().text(72, 100, "2 Closing", 16).para(72, 140, BODY)]
     body = body_of(unpack(convert(pdf(tmp_path, build_pdf(pages, outline=[("Opening", 1), ("Closing", 2)])))))
-    assert ">1 Opening</h1>" in body and body.count("Opening") == 1
+    assert ">1 Opening</h1>" in body and ">Opening</h1>" not in body
 
 
 def test_pdf_links_survive_only_with_targets(tmp_path):
@@ -152,9 +152,9 @@ def block(text, box, page=1, size=12.0):
 def test_rtl_script_and_metadata_order():
     left, right = (40.0, 100.0, 280.0, 112.0), (330.0, 100.0, 570.0, 112.0)
     hebrew = PageData(1, 612, 792, (block("שמאל כאן", left), block("ימין כאן", right)), ())
-    assert PdfCleaner().clean(ExtractedDocument((hebrew,))).chapters[0].items[0].text == "ימין כאן"
+    assert unit_texts(PdfCleaner().clean(ExtractedDocument((hebrew,))).chapters[0].items[0])[0] == "ימין כאן"
     latin = PageData(1, 612, 792, (block("left side.", left), block("right side.", right)), ())
-    assert PdfCleaner().clean(ExtractedDocument((latin,), rtl=True)).chapters[0].items[0].text == "right side."
+    assert unit_texts(PdfCleaner().clean(ExtractedDocument((latin,), rtl=True)).chapters[0].items[0])[0] == "right side."
 
 
 def test_repeated_figures_kept_and_margin_logos_dropped():

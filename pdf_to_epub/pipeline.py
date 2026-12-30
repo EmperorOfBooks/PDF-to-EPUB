@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator
 
-from lxml import etree
+from lxml import etree  # pyright: ignore[reportAttributeAccessIssue]
 
 from pdf_to_epub.archive_security import read_zip_archive
 from pdf_to_epub.builder import EpubBuilder, normalize_isbn, title_page_title

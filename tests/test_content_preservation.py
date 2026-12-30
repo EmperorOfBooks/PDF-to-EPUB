@@ -70,7 +70,7 @@ def test_invalid_roman_numerals_in_margin_survive(token):
 @pytest.mark.parametrize("top", [30, 100])
 def test_bare_chapter_number_becomes_heading(token, top):
     doc = ExtractedDocument((page_of(block(token, top, size=28, width=40), block(FILLER, 200), block(FILLER, 260)),))
-    headings = [item for item in items_of(PdfCleaner().clean(doc)) if item.kind == "heading"]
+    headings = [item for item in items_of(PdfCleaner().clean(doc)) if isinstance(item, FlowTextUnit) and item.kind == "heading"]
     assert [h.text for h in headings] == [token]
     assert headings[0].level == 1
 
@@ -123,7 +123,7 @@ def test_pdf_headings_get_ranked_levels():
         block("Evening", 200, size=18), block(FILLER, 250),
         block("Winter", 300, size=15), block(FILLER, 350),
     ),))
-    levels = [item.level for item in items_of(PdfCleaner().clean(doc)) if item.kind == "heading"]
+    levels = [item.level for item in items_of(PdfCleaner().clean(doc)) if isinstance(item, FlowTextUnit) and item.kind == "heading"]
     assert levels == [1, 2, 3]
 
 

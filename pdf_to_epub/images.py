@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import re
 
-from lxml import etree
+from lxml import etree  # pyright: ignore[reportAttributeAccessIssue]
 from PIL import Image
 
 from pdf_to_epub.errors import UnsafeXmlError

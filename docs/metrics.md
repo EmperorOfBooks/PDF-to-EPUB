@@ -3,6 +3,10 @@
 Date: 2026-10-03
 Scope: historical baseline, Phase 2 content improvements, and current modular architecture.
 
+## Note on version 0.2
+
+Everything below this note is a historical record. Since 0.2 the recall gate counts every word token, including short words and numbers, measures the packaged EPUB, and fails below 0.98. `epub_builder.py` has been removed and the placeholder test skips were dropped.
+
 ## Summary
 
 The baseline numbers below preserve the honest pre-refactor state under the stricter, letters-only multiset metric rules. Later rows record measured improvements without overwriting the original comparison point.

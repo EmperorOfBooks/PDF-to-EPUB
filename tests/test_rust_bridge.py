@@ -177,6 +177,6 @@ def test_pipeline_orders_whole_document_in_one_rust_call(tmp_path, monkeypatch):
     document = pipeline.extract()
     assert [c for c in calls if c[0] == "batch_sort_reading_order"] == [("batch_sort_reading_order", 2)]
     assert pipeline.stats.layout_engine == "rust"
-    text = " ".join(i.text for c in document.chapters for i in c.items)
+    text = " ".join(getattr(i, "text", "") for c in document.chapters for i in c.items)
     assert text.index("alpha") < text.index("bravo") < text.index("charlie")
     assert text[: text.index("bravo")].count("alpha") == 4

@@ -17,12 +17,6 @@ Python dependencies:
   colorama, 0.4.6
     BSD-3-Clause
 
-  defusedxml, 0.7.1
-    PSF-2.0 (Python Software Foundation License)
-
-  EbookLib, 0.20
-    AGPL-3.0-or-later (GNU Affero General Public License v3 or later)
-
   exceptiongroup, 1.3.0
     MIT
 
@@ -47,9 +41,6 @@ Python dependencies:
   Pygments, 2.19.2
     BSD-2-Clause
 
-  pypandoc, 1.17
-    MIT
-
   pypdfium2, 5.14.0
     Apache-2.0 OR BSD-3-Clause (bundled pdfium library; dual-licensed)
 
@@ -60,9 +51,6 @@ Python dependencies:
     MIT
 
   python-docx, 1.2.0
-    MIT
-
-  six, 1.17.0
     MIT
 
   tomli, 2.3.0
@@ -76,16 +64,13 @@ Python dependencies:
 
 Rust native dependencies (compiled into pdf_to_epub_core):
 
-  pyo3, 0.23.5
+  pyo3, 0.29.3
     Apache-2.0 OR MIT
 
   rayon, 1.12.0
     Apache-2.0 OR MIT
 
-  regex, 1.13.1
-    Apache-2.0 OR MIT
-
-  zip, 2.4.2
+  zip, 9.10.1
     MIT
 
 Copies of the licenses are provided in the 'licenses' directory.

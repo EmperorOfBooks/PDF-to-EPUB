@@ -214,7 +214,7 @@ class PdfExtractor:
                 dest = bookmark.get_dest()
                 index = dest.get_index() if dest is not None else None
                 title = " ".join(ftfy.fix_text(clean_source(bookmark.get_title() or "")).split())
-                if index is None or not title or not 0 <= index < len(document):
+                if dest is None or index is None or not title or not 0 <= index < len(document):
                     continue
                 height = float(document.get_page_size(index)[1])
                 entries.append(OutlineEntry(title, index + 1, int(bookmark.level), _dest_top(dest.raw, document, height)))
@@ -513,7 +513,7 @@ class PdfExtractor:
         try:
             if pil_image.mode == "CMYK":
                 pil_image = pil_image.convert("RGB")
-            if pil_image.mode == "RGBA" and pil_image.getextrema()[3] == (255, 255):
+            if pil_image.mode == "RGBA" and pil_image.getchannel("A").getextrema() == (255, 255):
                 pil_image = pil_image.convert("RGB")
             if pil_image.mode in ("RGBA", "LA") or (pil_image.mode == "P" and "transparency" in pil_image.info):
                 pil_image = pil_image.convert("RGBA")
