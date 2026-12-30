@@ -361,28 +361,86 @@ def _wrap(text: str, limit: int) -> list[str]:
     return lines
 
 
+_PAPER = (244, 239, 230)
+_INK = (28, 25, 21)
+_COVER_FONTS = (
+    "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+    "/Library/Fonts/Georgia.ttf",
+    "C:\\Windows\\Fonts\\georgia.ttf",
+)
+
+
 def synthesize_cover_svg(title: str, author: str = "", subtitle: str = "") -> bytes:
-    """Typographic SVG cover used as the shelf thumbnail when no graphic cover exists."""
+    """Letterpress title page. The packaged cover is the JPEG raster of this design."""
     width, height = COVER_TARGET_SIZE
-    title_lines = _wrap(title or "Untitled", 18)[:6]
-    size = 150 if len(title_lines) <= 3 else 130
-    y = 900 - (len(title_lines) - 1) * size * 0.6
+    title_lines = _wrap(title or "Untitled", 16)[:6]
+    size = 148 if len(title_lines) <= 3 else 120
+    y = 980 - (len(title_lines) - 1) * size * 0.55
     parts = [
         '<?xml version="1.0" encoding="utf-8"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
         f"<title>{escape(title or 'Untitled')}</title>",
-        f'<rect width="{width}" height="{height}" fill="#1f2a44"/>',
-        f'<rect x="80" y="80" width="{width - 160}" height="{height - 160}" fill="none" stroke="#c9b37e" stroke-width="6"/>',
-        '<g fill="#f5efe0" font-family="Georgia, \'Times New Roman\', serif" text-anchor="middle">',
+        f'<rect width="{width}" height="{height}" fill="#f4efe6"/>',
+        '<g fill="#1c1915" font-family="Georgia, \'Liberation Serif\', serif" text-anchor="middle">',
     ]
     for index, line in enumerate(title_lines):
-        parts.append(f'<text x="{width // 2}" y="{int(y + index * size * 1.2)}" font-size="{size}" font-weight="bold">{escape(line)}</text>')
-    next_y = int(y + len(title_lines) * size * 1.2 + 40)
+        parts.append(
+            f'<text x="{width // 2}" y="{int(y + index * size * 1.15)}" font-size="{size}">{escape(line)}</text>'
+        )
+    rule_y = int(y + len(title_lines) * size * 1.15 + 36)
+    parts.append(f'<line x1="{width // 2 - 180}" y1="{rule_y}" x2="{width // 2 + 180}" y2="{rule_y}" stroke="#1c1915" stroke-width="1"/>')
     if subtitle:
-        for index, line in enumerate(_wrap(subtitle, 34)[:3]):
-            parts.append(f'<text x="{width // 2}" y="{next_y + index * 100}" font-size="80" font-style="italic">{escape(line)}</text>')
+        for index, line in enumerate(_wrap(subtitle, 32)[:3]):
+            parts.append(f'<text x="{width // 2}" y="{rule_y + 90 + index * 70}" font-size="52">{escape(line)}</text>')
     if author:
         for index, line in enumerate(_wrap(author, 28)[:2]):
-            parts.append(f'<text x="{width // 2}" y="{height - 360 + index * 110}" font-size="90">{escape(line)}</text>')
+            parts.append(f'<text x="{width // 2}" y="{height - 420 + index * 64}" font-size="48">{escape(line)}</text>')
     parts.append("</g></svg>")
     return "".join(parts).encode("utf-8")
+
+
+def _cover_font(size: int):
+    from PIL import ImageFont
+
+    for path in _COVER_FONTS:
+        if Path(path).is_file():
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def synthesize_cover_jpeg(title: str, author: str = "", subtitle: str = "") -> bytes:
+    """Raster letterpress cover: warm paper, one ink, one hairline, title large, author small."""
+    from PIL import Image, ImageDraw
+
+    width, height = COVER_TARGET_SIZE
+    image = Image.new("RGB", (width, height), _PAPER)
+    draw = ImageDraw.Draw(image)
+    title_lines = _wrap(title or "Untitled", 16)[:6]
+    size = 132 if len(title_lines) <= 3 else 108
+    font = _cover_font(size)
+    y = 820
+    for line in title_lines:
+        box = draw.textbbox((0, 0), line, font=font)
+        draw.text(((width - (box[2] - box[0])) / 2, y), line, font=font, fill=_INK)
+        y += int(size * 1.2)
+    rule_y = y + 28
+    draw.line((width // 2 - 180, rule_y, width // 2 + 180, rule_y), fill=_INK, width=2)
+    if subtitle:
+        sub = _cover_font(48)
+        y = rule_y + 48
+        for line in _wrap(subtitle, 32)[:3]:
+            box = draw.textbbox((0, 0), line, font=sub)
+            draw.text(((width - (box[2] - box[0])) / 2, y), line, font=sub, fill=_INK)
+            y += 64
+    if author:
+        small = _cover_font(42)
+        y = height - 460
+        for line in _wrap(author, 28)[:2]:
+            box = draw.textbbox((0, 0), line, font=small)
+            draw.text(((width - (box[2] - box[0])) / 2, y), line, font=small, fill=_INK)
+            y += 58
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=92)
+    return buffer.getvalue()

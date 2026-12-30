@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import posixpath
 import re
+from pathlib import Path
 from typing import Any, Iterator
 
 from pdf_to_epub.archive_security import read_zip_archive
 from pdf_to_epub.errors import OfficeExtractionError
 from pdf_to_epub.extractor import safe_url
 from pdf_to_epub.inline import NOTE_RE, StyledRun, clean_source, link, note_ref, page_break, render_runs, strip_markup
-from pdf_to_epub.model import CleanedDocument, DocumentMetadata
+from pdf_to_epub.model import Cell, CleanedDocument, DocumentMetadata, NestedTable, cell_text
 from pdf_to_epub.office_flow import CAPTION_RE, OfficeFlow, tidy
 from pdf_to_epub.safexml import parse_xml
 
@@ -177,8 +178,28 @@ class DocxReader:
                 self._paragraph(el)
             elif name == "tbl":
                 self._table(el)
-            elif name not in _SKIP and name != "altChunk":
+            elif name == "altChunk":
+                self._alt_chunk(el)
+            elif name not in _SKIP:
                 self._blocks(el)
+
+    def _alt_chunk(self, el: Any) -> None:
+        """Keep the visible result of an embedded HTML or text chunk."""
+        rel = self.rels.get(attr(el, "id"))
+        if not rel or rel[2] or rel[1] not in self.parts:
+            return
+        payload = self.parts[rel[1]]
+        head = payload.lstrip()[:32].lower()
+        if head.startswith(b"<") or b"<html" in payload[:200].lower():
+            from pdf_to_epub.html_reader import HtmlReader
+            reader = HtmlReader(payload, Path("."))
+            reader.blocks(reader.body)
+            self.flow.items.extend(reader.flow.items)
+            return
+        text = payload.decode("utf-8", "replace")
+        for line in text.splitlines():
+            if line.strip():
+                self.flow.text("paragraph", line)
 
     def _style_info(self, p: Any) -> tuple[str, int, str, str]:
         ppr = child(p, "pPr")
@@ -235,11 +256,18 @@ class DocxReader:
         ctx.flush_extras()
 
     def _table(self, tbl: Any) -> None:
-        rows: list[tuple[str, ...]] = []
+        rows, header, extras = self._table_rows(tbl)
+        self.flow.table(rows, header and len(rows) > 1)
+        for ctx in extras:
+            ctx.flush_extras()
+
+    def _table_rows(self, tbl: Any) -> tuple[list[tuple[Cell, ...]], bool, list[_Inline]]:
+        rows: list[tuple[Cell, ...]] = []
         extras: list[_Inline] = []
         header = False
         for tr in _children(tbl, "tr"):
-            cells, bold_flags = [], []
+            cells: list[Cell] = []
+            bold_flags: list[bool] = []
             for tc in _children(tr, "tc"):
                 ctx = _Inline(self, styled=True)
                 cells.append(ctx.cell(tc))
@@ -254,9 +282,7 @@ class DocxReader:
             elif header and not on(child(_first_row(tbl), "trPr", "tblHeader")) and bold_flags and all(bold_flags):
                 header = False
             rows.append(tuple(cells))
-        self.flow.table(rows, header and len(rows) > 1)
-        for ctx in extras:
-            ctx.flush_extras()
+        return rows, header, extras
 
 
 def _children(el: Any, name: str) -> Iterator[Any]:
@@ -297,15 +323,29 @@ class _Inline:
         self._flush()
         return "".join(self.out)
 
-    def cell(self, el: Any) -> str:
+    def cell(self, el: Any) -> Cell:
+        nested: NestedTable | None = None
         for c in el:
             name = ln(c)
-            if name == "p":
+            if name == "tbl":
+                rows, header, extras = self.r._table_rows(c)
+                nested = NestedTable(tuple(rows), header and len(rows) > 1, tidy(self.result()))
+                # The nested table's text stays inside the nested table.
+                self.out, self.runs = [], []
+                for extra in extras:
+                    extra.images.clear()
+                    extra.boxes.clear()
+            elif name == "p":
                 self.visit(c)
                 self.raw(" ")
             elif name not in _SKIP:
-                self.cell(c)
-        return tidy(self.result())
+                inner = self.cell(c)
+                if isinstance(inner, NestedTable):
+                    nested = inner
+        text = tidy(self.result())
+        if nested is not None:
+            return NestedTable(nested.rows, nested.has_header_row, nested.lead or text)
+        return text
 
     def visit(self, el: Any) -> None:
         for c in el:
@@ -364,7 +404,7 @@ class _Inline:
                     self.r.note_numbers[kind] += 1
                     marker = str(self.r.note_numbers[kind])
                     inner = _Inline(self.r, styled=True, in_note=True)
-                    note_id = self.r.flow.note(marker, inner.cell(note), kind == "endnotes")
+                    note_id = self.r.flow.note(marker, cell_text(inner.cell(note)), kind == "endnotes")
                     self.raw(note_ref(note_id, marker))
             elif name in ("drawing", "pict", "object", "AlternateContent"):
                 self.drawing(c)

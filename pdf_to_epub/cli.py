@@ -8,16 +8,20 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from pdf_to_epub.errors import ConversionError
+from pdf_to_epub.errors import ConversionError, EncryptedPdfError
 from pdf_to_epub.pipeline import SUPPORTED_FORMATS, ConversionPipeline
+
+# Higher exit codes are more severe. A batch returns the worst code it saw.
+_SEVERITY = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="pdf-to-epub", description="Convert PDF, DOCX, ODT, RTF and DOC files into reflowable EPUB 3.")
-    parser.add_argument("-i", "--input", required=True, help="source file, or a directory to convert in batch")
+    parser.add_argument("-i", "--input", help="source file, or a directory to convert in batch")
     parser.add_argument("-o", "--output", help="output .epub path or directory (default: next to the input)")
     parser.add_argument("--report", help="path for the JSON audit report (default: <output>.report.json)")
     parser.add_argument("--summary", action="store_true", help="also write a short text summary next to the report")
+    parser.add_argument("--ui", action="store_true", help="open the local proof sheet in a browser")
     meta = parser.add_argument_group("metadata")
     meta.add_argument("--title")
     meta.add_argument("--author")
@@ -42,18 +46,55 @@ def resolve_output_path(input_path: Path, output_path: Path | None) -> Path:
     return output_path if output_path.suffix.lower() == ".epub" else output_path.with_suffix(".epub")
 
 
+def _worse(current: int, new: int) -> int:
+    return new if _SEVERITY.get(new, new) > _SEVERITY.get(current, current) else current
+
+
+def _password_for(path: Path, given: str | None, prompt: bool) -> str | None:
+    if given:
+        return given
+    if not prompt:
+        return given
+    if path.suffix.lower() != ".pdf":
+        return None
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(1024)
+    except OSError:
+        return None
+    if b"/Encrypt" not in head and b"%PDF" not in head:
+        return None
+    # The header check is only a hint; the pipeline raises if the file is locked.
+    if b"/Encrypt" not in path.read_bytes()[: min(path.stat().st_size, 2_000_000)]:
+        return None
+    entered = getpass.getpass(f"PDF password for {path.name}: ")
+    return entered
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.ui:
+        from pdf_to_epub.ui import serve
+        return serve()
+    if not args.input:
+        print("Input file not found: (none)", file=sys.stderr)
+        return 1
     source = Path(args.input).expanduser().resolve()
     if not source.exists():
         print(f"Input file not found: {source}", file=sys.stderr)
         return 1
-    password = getpass.getpass("PDF password: ") if args.password == "" else args.password
+    prompt = args.password == ""
+    password = None if prompt else args.password
     output = Path(args.output).expanduser().resolve() if args.output else None
 
     if source.is_dir():
-        if args.title or args.isbn or args.report:
-            print("--title, --isbn and --report apply to a single file, not a directory.", file=sys.stderr)
+        shared = [name for name, value in (
+            ("--title", args.title), ("--author", args.author), ("--language", args.language),
+            ("--isbn", args.isbn), ("--publisher", args.publisher), ("--cover", args.cover),
+            ("--report", args.report), ("--password", password),
+        ) if value]
+        if shared:
+            print(f"{', '.join(shared)} apply to a single file, not a directory.", file=sys.stderr)
             return 1
         files = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower().lstrip(".") in SUPPORTED_FORMATS)
         if not files:
@@ -67,12 +108,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         jobs = [(source, resolve_output_path(source, output))]
 
     code = 0
+    first_failure = ""
     for path, target in jobs:
+        file_password = _password_for(path, password, prompt) if source.is_dir() or prompt else password
         try:
             pipeline = ConversionPipeline(
                 path, target, title=args.title, include_colophon=args.include_colophon, ocr_heuristics=args.ocr_heuristics,
                 report_path=args.report, author=args.author, language=args.language, isbn=args.isbn, publisher=args.publisher,
-                password=password, cover=args.cover, epubcheck=args.epubcheck, summary=args.summary,
+                password=file_password, cover=args.cover, epubcheck=args.epubcheck, summary=args.summary,
             )
         except ConversionError as error:
             print(error, file=sys.stderr)
@@ -82,10 +125,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             for warning in outcome.report["diagnostics"]["warnings"]:
                 print(f"warning: {warning}", file=sys.stderr)
         if outcome.exit_code:
-            print(f"{path.name}: {outcome.message}" if len(jobs) > 1 else outcome.message, file=sys.stderr)
-            code = code or outcome.exit_code
+            message = f"{path.name}: {outcome.message}" if len(jobs) > 1 else outcome.message
+            print(message, file=sys.stderr)
+            if not first_failure:
+                first_failure = message
+            code = _worse(code, outcome.exit_code)
         else:
             print(outcome.output_path)
+    if first_failure and len(jobs) > 1:
+        print(f"First failure: {first_failure}", file=sys.stderr)
     return code
 
 

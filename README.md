@@ -21,6 +21,8 @@ A digital PDF or a DOCX converts with only the dependencies installed by this co
 ```bash
 pdf-to-epub --input book.pdf --output book.epub
 python -m pdf_to_epub -i manuscript.docx --author "Jane Doe" --language en --isbn 9783161484100 --publisher "Acme Press"
+pdf-to-epub --ui
+python -m pdf_to_epub --ui
 ```
 
 | Flag | Meaning |
@@ -39,10 +41,11 @@ python -m pdf_to_epub -i manuscript.docx --author "Jane Doe" --language en --isb
 | `--colophon`, `--no-colophon` | Append or omit a colophon page. Omitted by default. |
 | `--ocr-heuristics` | Extra cleanup for OCR-derived text, such as repairing `Chapter &` and dropping repeated-character noise. |
 | `--epubcheck` | Validate the result with EPUBCheck before writing it. Requires Java. |
+| `--ui` | Open the local proof sheet. It binds to `127.0.0.1` on a free port. The command line still works without it. |
 
-In batch mode `--title`, `--isbn` and `--report` are refused because they describe a single book.
+In batch mode `--title`, `--author`, `--language`, `--isbn`, `--publisher`, `--password` with a value, `--cover` and `--report` are refused, because they describe a single book. `--password` with no value prompts once for each encrypted PDF. Files that share a stem keep both books: `notes.pdf` and `notes.docx` become `notes-pdf.epub` and `notes-docx.epub`. A batch reports the first failure, continues, and returns the most severe exit code.
 
-Exit codes: `0` success, `1` general failure or invalid input, `2` no usable text or office import failure, `3` recall gate failure, `4` archive security failure, `5` encrypted PDF, `6` EPUBCheck failure.
+Exit codes: `0` success, `1` general failure or invalid input, `2` no usable text or office import failure, `3` recall gate failure, `4` archive security failure, `5` encrypted PDF, `6` EPUBCheck failure. The most severe code is the highest of these.
 
 ## Python API
 
@@ -75,7 +78,7 @@ EPUBCheck 5.4.0 is downloaded once into your cache directory and its SHA-256 is 
 
 ## What the output contains
 
-- A cover image marked `properties="cover-image"`. A graphic cover found at the start of a PDF is rendered to a 1600×2560 JPEG and left out of the reading order. Otherwise an SVG cover is generated from the title and author. The cover is declared in the package metadata and has no page of its own in the spine.
+- A cover image marked `properties="cover-image"`. A graphic cover found at the start of a PDF is rendered to a 1600×2560 JPEG and left out of the reading order. Otherwise a letterpress title page is drawn on warm paper and saved as a JPEG of the same size. The cover is declared in the package metadata and has no page of its own in the spine.
 - `h1`–`h3` headings, a nav document, an NCX, landmarks and a page list. Source pages are marked with `role="doc-pagebreak"`. Office documents get page markers from their recorded page breaks, or a single first-page marker when they have none.
 - Title, author, language, ISBN and publisher metadata, plus schema.org accessibility metadata. If any figure lacks a real description, the book does not claim that text alone is sufficient or that it has no hazards.
 - Footnotes and endnotes linked in both directions, including across files.
@@ -97,7 +100,9 @@ The package follows the EPUB 3 conventions retailers such as IngramSpark expect.
 
 The converter compares the words in the source with the words in the packaged EPUB. Below 98% the conversion fails and no EPUB is written, though the report is. If the recall gate or EPUBCheck rejects the result and an earlier file already exists at the output path, that file is renamed to `<output>.previous` so it cannot be mistaken for the new result. The gate covers office documents and text recovered by OCR. Pages left empty because no OCR engine was available add nothing to the count.
 
-Removed page furniture, the text of a detected cover page and noise removed by `--ocr-heuristics` are subtracted from the denominator, but only when the cleaner recorded each removal. The gate therefore measures body text alone. The report lists those removals and their word count in `excluded_furniture`. `recall_raw` shows the score with those words left in the denominator. For ODT, RTF and DOC the source words are taken from the output of LibreOffice or Pandoc.
+Removed page furniture, the text of a detected cover page and noise removed by `--ocr-heuristics` are subtracted from the denominator, but only when the cleaner recorded each removal. The gate therefore measures body text alone. The report lists those removals and their word count in `excluded_furniture`. `recall_raw` shows the score with those words left in the denominator. If every source word was classified as furniture, the gate fails rather than treating an empty chapter as a perfect recall. For ODT, RTF and DOC the source words are taken from the output of LibreOffice or Pandoc, and the report names which of those tools ran.
+
+The `metadata` section of the report says whether the title, author, language, publisher and ISBN came from a flag, the document, the title page, the text, or the file name. A placeholder title such as `Untitled` or `Document1` is ignored. A language flag wins. Otherwise, when the document language and the text disagree, the language of the text is written into the book and used for hyphenation.
 
 Reports contain file names only, and home directories and the local user name are redacted.
 
@@ -105,7 +110,11 @@ Reports contain file names only, and home directories and the local user name ar
 
 Archive checks live in Rust (`src/archive.rs`) and apply to both DOCX/ODT input and EPUB output. They reject non-zip input, path traversal, symlinks, duplicate, overlapping and encrypted entries, more than 10,000 entries, entries over 50 MB, totals over 250 MB, and compression ratios over 100:1 for entries above 16 KiB. Extraction and packaging write nothing when a check fails. The same limits apply to the EPUB being produced.
 
-XML with a DOCTYPE or entity declaration is refused. Password-protected PDFs raise `EncryptedPdfError`, and passwords are not logged.
+XML with a DOCTYPE or entity declaration is refused. Password-protected PDFs raise `EncryptedPdfError`, and passwords are not logged. The exact password is removed from warnings and from the report before either is written. A one-character password is removed only when it stands alone, so it cannot rewrite the rest of the message. An empty password stays empty.
+
+## Proof sheet
+
+`pdf-to-epub --ui` serves a proof sheet from this machine and opens it in the local browser. Uploaded files are written to a temporary directory, converted with the same pipeline as the command line, and deleted after the job. Nothing is sent off the machine. Each file has its own title, author, language, ISBN, publisher, password and cover. After a run the sheet shows the cover, the metadata that was used, the chapters and their page ranges, recall as a fraction, EPUBCheck, and the warnings. A failed job shows the report and, when an earlier EPUB was moved aside, the `.previous` path.
 
 ## Development
 

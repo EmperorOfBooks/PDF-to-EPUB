@@ -74,6 +74,18 @@ impl Ctx<'_> {
         out
     }
 
+    fn median_width(&self, idx: &[usize]) -> f64 {
+        let mut widths: Vec<f64> = idx.iter().map(|&i| self.b[i].width()).collect();
+        widths.sort_by(|a, b| cmp(*a, *b));
+        if widths.is_empty() { 0.0 } else { widths[widths.len() / 2] }
+    }
+
+    /// A head, figure, or full measure line is wider than the columns beside it.
+    fn spanning(&self, idx: &[usize]) -> Vec<bool> {
+        let typical = self.median_width(idx);
+        idx.iter().map(|&i| typical > 0.0 && self.b[i].width() > typical * 1.8).collect()
+    }
+
     /// Split on vertical whitespace. Returns groups left-to-right with their x extents.
     fn split(&self, idx: &[usize]) -> Vec<(f64, f64, Vec<usize>)> {
         let mut sorted = idx.to_vec();
@@ -102,6 +114,9 @@ impl Ctx<'_> {
         if groups.len() < 2 || groups.iter().any(|g| g.1 - g.0 < self.width * 0.08) {
             return false;
         }
+        if groups.windows(2).any(|w| w[1].0 < w[0].1 - gutter(self.width)) {
+            return false;
+        }
         if !strict {
             return true;
         }
@@ -125,15 +140,16 @@ impl Ctx<'_> {
             out.extend(self.rows(idx));
             return;
         }
+        let span_flags = self.spanning(idx);
+        let narrow: Vec<usize> = idx.iter().copied().zip(span_flags.iter()).filter(|(_, span)| !**span).map(|(i, _)| i).collect();
         let groups = self.split(idx);
-        if self.plausible(&groups, depth > 0) {
+        if narrow.len() == idx.len() && self.plausible(&groups, depth > 0) {
             self.emit(groups, depth, out);
             return;
         }
         // Look for columns interrupted by spanning blocks such as a full-width title.
-        let narrow: Vec<usize> = idx.iter().copied().filter(|&i| self.b[i].width() <= self.width * 0.5).collect();
         let candidates = self.split(&narrow);
-        if narrow.len() < idx.len() && candidates.len() >= 2 {
+        if narrow.len() < idx.len() && self.plausible(&candidates, false) {
             let cuts: Vec<f64> = candidates.windows(2).map(|w| (w[0].1 + w[1].0) / 2.0).collect();
             let mut band: Vec<usize> = Vec::new();
             let mut sorted = idx.to_vec();
@@ -149,6 +165,10 @@ impl Ctx<'_> {
                 }
             }
             self.flush(&band, depth, out);
+            return;
+        }
+        if self.plausible(&groups, depth > 0) {
+            self.emit(groups, depth, out);
             return;
         }
         out.extend(self.rows(idx));
@@ -182,7 +202,8 @@ pub fn columns(b: &[BBox], width: f64, rtl: bool) -> Vec<Vec<usize>> {
     let idx: Vec<usize> = (0..b.len()).collect();
     let mut groups = ctx.split(&idx);
     if !ctx.plausible(&groups, false) {
-        let narrow: Vec<usize> = idx.iter().copied().filter(|&i| b[i].width() <= ctx.width * 0.5).collect();
+        let flags = ctx.spanning(&idx);
+        let narrow: Vec<usize> = idx.iter().copied().zip(flags).filter(|(_, span)| !span).map(|(i, _)| i).collect();
         groups = ctx.split(&narrow);
         if !ctx.plausible(&groups, true) {
             return vec![ctx.rows(&idx)];

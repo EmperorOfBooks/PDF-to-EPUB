@@ -1,0 +1,43 @@
+@font-face { font-family: "Fraunces"; src: url("fonts/Fraunces.ttf") format("truetype"); font-weight: 100 900; font-style: normal; }
+@font-face { font-family: "Literata"; src: url("fonts/Literata.ttf") format("truetype"); font-weight: 200 900; font-style: normal; }
+@font-face { font-family: "Courier Prime"; src: url("fonts/CourierPrime-Regular.ttf") format("truetype"); font-weight: 400; font-style: normal; }
+
+:root { color: #1c1915; background: #f4efe6; }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: #f4efe6; color: #1c1915; }
+body { font-family: "Literata", "Liberation Serif", serif; font-size: 17px; line-height: 1.45; }
+main { max-width: 42rem; margin: 0 auto; padding: 2.4rem 1.4rem 4rem; }
+
+.mark { font-variant: small-caps; letter-spacing: 0.18em; font-size: 0.95rem; margin: 0; }
+.rule { border: 0; border-top: 1px solid #1c1915; margin: 0.7rem 0 1.6rem; }
+
+h1.book { font-family: "Fraunces", "Liberation Serif", serif; font-weight: 500; font-size: 2.4rem; line-height: 1.1; margin: 0 0 0.4rem; }
+.lead { margin: 0 0 1.4rem; }
+
+.file { margin: 0 0 1.8rem; padding: 0; }
+.file h2 { font-family: "Fraunces", serif; font-weight: 500; font-size: 1.35rem; margin: 0 0 0.6rem; }
+label { display: block; margin: 0.55rem 0 0.15rem; font-size: 0.92rem; }
+input[type="text"], input[type="password"] {
+  width: 100%; border: 0; border-bottom: 1px solid #1c1915; background: transparent;
+  color: #1c1915; font: inherit; padding: 0.15rem 0;
+}
+input[type="file"] { font: inherit; color: #1c1915; }
+input[type="file"]::file-selector-button {
+  border: 0; border-bottom: 1px solid #1c1915; border-radius: 0;
+  background: transparent; color: #1c1915; font: inherit; padding: 0 0.2rem; margin-right: 0.4rem;
+}
+
+button.make {
+  margin-top: 0.8rem; border: 0; border-radius: 0; background: #1c1915; color: #f4efe6;
+  font-family: "Literata", serif; font-size: 1rem; padding: 0.55rem 0.9rem;
+}
+button.text { border: 0; border-bottom: 1px solid #1c1915; background: transparent; color: #1c1915; font: inherit; padding: 0; }
+
+.stage { font-family: "Courier Prime", monospace; margin: 1.2rem 0; }
+.fail, .warn-bad { color: #8d2f2a; }
+.meta, .counts, pre { font-family: "Courier Prime", monospace; font-size: 0.92rem; }
+pre { white-space: pre-wrap; margin: 0.4rem 0 1rem; }
+.excerpt { margin-top: 1rem; }
+.cover { display: block; width: 11rem; height: auto; margin: 0.6rem 0 1rem; }
+ol.chapters { padding-left: 1.2rem; }
+.warnings p { margin: 0.35rem 0; }

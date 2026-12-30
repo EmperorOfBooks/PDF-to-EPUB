@@ -8,7 +8,8 @@ from dataclasses import replace
 from pdf_to_epub.inline import PAGE_RE, strip_markup
 from pdf_to_epub.language import is_chapter_heading, is_chapter_label
 from pdf_to_epub.model import (
-    ChapterContent, CleanedDocument, DocumentMetadata, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit, FlowUnit,
+    Cell, ChapterContent, CleanedDocument, DocumentMetadata, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit,
+    FlowUnit, cell_text,
 )
 
 CAPTION_RE = re.compile(r"^(?:fig(?:ure)?|abb(?:ildung)?|figura|image|plate|chart|diagram|table|таблица|рис(?:унок)?)\.?\s*\d", re.I)
@@ -50,8 +51,8 @@ class OfficeFlow:
     def image(self, data: bytes, ext: str, alt: str = "", caption: str = "") -> None:
         self.items.append(FlowImageUnit("image", self.y, self.page, data, ext, tidy(alt), full_width=True, caption=tidy(caption)))
 
-    def table(self, rows: list[tuple[str, ...]], header: bool) -> None:
-        if any(strip_markup(c).strip() for r in rows for c in r):
+    def table(self, rows: list[tuple[Cell, ...]], header: bool) -> None:
+        if any(strip_markup(cell_text(c)).strip() for r in rows for c in r):
             self.items.append(FlowTableUnit("table", self.y, self.page, tuple(rows), has_header_row=header))
 
     def note(self, marker: str, text: str, endnote: bool = False) -> int:

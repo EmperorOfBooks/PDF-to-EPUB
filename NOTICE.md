@@ -73,4 +73,15 @@ Rust native dependencies (compiled into pdf_to_epub_core):
   zip, 9.10.1
     MIT
 
+Bundled fonts, used only by the local proof sheet:
+
+  Fraunces
+    SIL Open Font License 1.1
+
+  Literata
+    SIL Open Font License 1.1
+
+  Courier Prime
+    SIL Open Font License 1.1
+
 Copies of the licenses are provided in the 'licenses' directory.

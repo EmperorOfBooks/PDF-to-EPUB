@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlparse
 
 from pdf_to_epub.extractor import safe_url
 from pdf_to_epub.inline import StyledRun, clean_source, link, note_ref, render_runs, strip_markup
-from pdf_to_epub.model import CleanedDocument, DocumentMetadata
+from pdf_to_epub.model import Cell, CleanedDocument, DocumentMetadata, NestedTable
 from pdf_to_epub.office_flow import OfficeFlow, tidy
 from pdf_to_epub.safexml import parse_html
 
@@ -176,7 +176,14 @@ class HtmlReader:
             cap = _Inline(self)
             cap.children(caption)
             self.flow.text("paragraph", cap.result())
-        rows: list[tuple[str, ...]] = []
+        rows, header, extras = self._table_rows(el)
+        self.flow.table(rows, header)
+        for buf in extras:
+            buf.emit_images()
+        return
+
+    def _table_rows(self, el: Any) -> tuple[list[tuple[Cell, ...]], bool, list[_Inline]]:
+        rows: list[tuple[Cell, ...]] = []
         extras: list[_Inline] = []
         header = False
         for group in el:
@@ -188,18 +195,30 @@ class HtmlReader:
                     continue
                 if not rows:
                     header = gname == "thead" or all(tag(c) == "th" for c in cells)
-                row: list[str] = []
+                row: list[Cell] = []
                 for c in cells:
                     buf = _Inline(self)
-                    buf.children(c)
-                    extras.append(buf)
-                    row.append(tidy(buf.result()))
+                    nested_el = next((n for n in c.iter("table") if n is not c), None)
+                    if nested_el is not None:
+                        lead = _Inline(self)
+                        lead.add(c.text)
+                        for child in c:
+                            if child is nested_el or nested_el in child.iter():
+                                continue
+                            lead.visit(child)
+                            lead.add(child.tail)
+                        nested_rows, nested_header, nested_extras = self._table_rows(nested_el)
+                        extras.extend(nested_extras)
+                        extras.append(lead)
+                        row.append(NestedTable(tuple(nested_rows), nested_header, tidy(lead.result())))
+                    else:
+                        buf.children(c)
+                        extras.append(buf)
+                        row.append(tidy(buf.result()))
                     span = c.get("colspan") or "1"
                     row.extend([""] * (min(int(span), 64) - 1 if span.isdigit() else 0))
                 rows.append(tuple(row))
-        self.flow.table(rows, header)
-        for buf in extras:
-            buf.emit_images()
+        return rows, header, extras
 
     def note(self, a: Any) -> str:
         key = unquote(a.get("href")[1:])

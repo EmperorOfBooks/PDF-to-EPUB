@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Proof sheet</title>
+  <link rel="stylesheet" href="/sheet.css">
+</head>
+<body>
+  <main>
+    <p class="mark">pdf to epub</p>
+    <hr class="rule">
+    <p class="lead">Choose a file, or several. Each one keeps its own title, author, language, ISBN, publisher, password, and cover.</p>
+    <label>Files <input id="picker" type="file" multiple accept=".pdf,.docx,.odt,.rtf,.doc"></label>
+    <div id="stack"></div>
+    <button class="make" id="make" type="button">Make the EPUB</button>
+    <pre class="stage" id="stage" hidden></pre>
+    <div id="result" hidden></div>
+    <p><button class="text" id="open" type="button" hidden>Open the output folder</button></p>
+  </main>
+  <script src="/sheet.js"></script>
+</body>
+</html>

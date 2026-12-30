@@ -35,6 +35,15 @@ from pdf_to_epub.telemetry import (
 )
 
 logger = logging.getLogger("pdf_to_epub")
+
+
+def scrub_password(text: str, password: str | None) -> str:
+    """Remove the exact password. A one-character password is not stripped out of longer words."""
+    if not password or not text:
+        return text
+    if len(password) == 1:
+        return re.sub(rf"(?<!\w){re.escape(password)}(?!\w)", "<redacted>", text)
+    return text.replace(password, "<redacted>")
 SUPPORTED_FORMATS = ("pdf", "docx", "odt", "rtf", "doc")
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _JUNK_TITLE = re.compile(r"^(?:untitled.*|title|document\d*|microsoft word\s*-.*|.*\.(?:docx?|pdf|indd|tex|dvi|qxd))$", re.I)
@@ -228,7 +237,10 @@ class ConversionPipeline:
         self.report_path = Path(report_path).expanduser().resolve() if report_path else self.output_path.with_suffix(".report.json")
         self.title, self.author, self.publisher = title, author, publisher
         self.language = normalize_language(language)
-        self.isbn = normalize_isbn(isbn) if isbn else None
+        if isbn:
+            self.isbn = normalize_isbn(isbn)
+        else:
+            self.isbn = None
         self.include_colophon, self.ocr_heuristics = include_colophon, ocr_heuristics
         self.ocr_engine = ocr_engine
         self._password = password
@@ -248,8 +260,19 @@ class ConversionPipeline:
         finally:
             self.stats.stage_durations[name] = round(time.perf_counter() - started, 3)
 
-    def _resolve_language(self, declared: str, sample: str) -> str:
-        return self.language or normalize_language(declared, strict=False) or detect_language(sample) or DEFAULT_LANGUAGE
+    def _resolve_language(self, declared: str, sample: str) -> tuple[str, str]:
+        """CLI language wins. Otherwise a clear reading of the text beats a conflicting metadata tag."""
+        if self.language:
+            return self.language, "flag"
+        guessed = detect_language(sample)
+        declared_n = normalize_language(declared, strict=False)
+        if guessed and declared_n and guessed != declared_n.split("-")[0].lower():
+            return guessed, "text"
+        if declared_n:
+            return declared_n, "document"
+        if guessed:
+            return guessed, "text"
+        return DEFAULT_LANGUAGE, "default"
 
     def extract(self) -> CleanedDocument:
         """Run every stage up to a cleaned document and fill ``self.stats.input_tokens``."""
@@ -263,20 +286,26 @@ class ConversionPipeline:
             with self._stage("ocr"):
                 extracted = route_pages(extracted, stats, self.ocr_engine, self._password, self.language or extracted.metadata.language)
             # Pages left empty because OCR was unavailable contribute no tokens.
-            stats.input_tokens = [t for p in extracted.pages for t in tokenize_words(p.raw_text)]
-            language = self._resolve_language(extracted.metadata.language, " ".join(p.raw_text for p in extracted.pages[:30]))
+            # Join pages before counting so a word hyphenated across a page break is one word.
+            stats.input_tokens = tokenize_words("\n".join(p.raw_text for p in extracted.pages))
+            language, language_source = self._resolve_language(
+                extracted.metadata.language, " ".join(p.raw_text for p in extracted.pages[:30])
+            )
             with self._stage("clean"):
                 document = PdfCleaner(stats=stats, ocr_heuristics=self.ocr_heuristics, language=language, password=self._password).clean(extracted)
         else:
             with self._stage("extract"):
                 document = OfficeExtractor(self.input_path, stats, stats.source_format).extract()
             sample = " ".join(strip_markup(t) for c in document.chapters[:10] for u in c.items for t in unit_texts(u))
-            language = self._resolve_language(document.metadata.language, sample)
+            language, language_source = self._resolve_language(document.metadata.language, sample)
             stats.page_count = max((u.page_number for c in document.chapters for u in c.items), default=0)
         meta = document.metadata
-        if _JUNK_TITLE.match(meta.title):
+        junk = bool(meta.title and _JUNK_TITLE.match(meta.title))
+        if junk:
             meta = replace(meta, title="")
-        return replace(document, metadata=replace(meta, language=language), rtl=document.rtl or is_rtl_language(self.language))
+        self._language_source = language_source
+        self._title_was_junk = junk
+        return replace(document, metadata=replace(meta, language=language), rtl=document.rtl or is_rtl_language(language))
 
     def run(self) -> Path:
         """Convert and return the EPUB path. Raises a ``ConversionError`` on any failure."""
@@ -292,11 +321,30 @@ class ConversionPipeline:
         document = self.extract()
         stats = self.stats
         for warning in stats.warnings:
-            logger.warning(warning)
+            logger.warning(self._scrub(warning))
         if override:
             base = document.cover or CoverInfo("NONE", 0.0, None)
             document = replace(document, cover=replace(base, jpeg=override[0], width=override[1], height=override[2], source="override"))
         title = self.title or document.metadata.title or title_page_title(document.title_page) or self.input_path.stem
+        if self.title:
+            title_source = "flag"
+        elif document.metadata.title:
+            title_source = "document"
+        elif title_page_title(document.title_page):
+            title_source = "title page"
+        else:
+            title_source = "file name"
+        if document.metadata.title and document.title_page and title_page_title(document.title_page):
+            page_title = title_page_title(document.title_page)
+            if page_title and document.metadata.title and page_title.casefold() != document.metadata.title.casefold() and not self.title:
+                stats.warnings.append(
+                    f"The title page reads “{page_title}”; the document metadata reads “{document.metadata.title}”. "
+                    f"The title was taken from the {title_source}."
+                )
+        author = self.author or document.metadata.author
+        author_source = "flag" if self.author else ("document" if document.metadata.author else "none")
+        if not author and document.title_page and document.title_page.authors:
+            author_source = "title page"
 
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".pdf-to-epub-", dir=self.output_path.parent) as tmp:
@@ -308,7 +356,8 @@ class ConversionPipeline:
             stats.cover = {**(stats.cover or {"classification": "NONE", "confidence": 0.0, "page_number": None}), "source": result.cover_source}
             produced = epub_tokens(staged)
             source = stats.input_tokens or []
-            recall = multiset_recall(source, produced, stats.furniture_tokens())
+            with self._stage("recall"):
+                recall = multiset_recall(source, produced, stats.furniture_tokens())
 
             def report(failure: ConversionError | None = None) -> dict[str, Any]:
                 data = build_report(stats=stats, document=document, chapter_files=result.chapter_files,
@@ -320,6 +369,16 @@ class ConversionPipeline:
                     if previous is not None:
                         data["output"]["previous_moved_to"] = sanitize_telemetry_payload(previous.name)
                         failure.add_detail(f"The earlier file at that path was moved to {previous.name}.")
+                data["metadata"] = {
+                    "title": {"value": title, "source": title_source},
+                    "author": {"value": author or "", "source": author_source},
+                    "language": {"value": document.metadata.language, "source": getattr(self, "_language_source", "default")},
+                    "publisher": {"value": self.publisher or document.metadata.publisher or "", "source": "flag" if self.publisher else "document"},
+                    "isbn": {"value": self.isbn or "", "source": "flag" if self.isbn else "none"},
+                }
+                if getattr(self, "_title_was_junk", False) and not self.title:
+                    data["metadata"]["title"]["rejected"] = "document title looked like a placeholder"
+                data = self._scrub_report(data)
                 write_report(self.report_path, data)
                 if self.summary:
                     self.report_path.with_suffix(".summary.txt").write_text(summarize_report(data), encoding="utf-8")
@@ -364,7 +423,22 @@ class ConversionPipeline:
             return ConversionOutcome(1, None, self._scrub(f"Conversion failed: {error}"), self.report)
 
     def _scrub(self, message: str) -> str:
-        return message.replace(self._password, "<redacted>") if self._password else message
+        return scrub_password(message, self._password)
+
+    def _scrub_report(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not self._password:
+            return data
+
+        def walk(value: Any) -> Any:
+            if isinstance(value, str):
+                return scrub_password(value, self._password)
+            if isinstance(value, dict):
+                return {k: walk(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [walk(v) for v in value]
+            return value
+
+        return walk(data)
 
 
 def convert(input_path: str | Path, output_path: str | Path | None = None, **options: Any) -> Path:
