@@ -129,13 +129,13 @@ GitHub Actions (`.github/workflows/ci.yml`) runs all three, including EPUBCheck 
 
 Python code lives in `pdf_to_epub/` and Rust code in `src/`. If the extension is not built, for example when running straight from a checkout, pure-Python fallbacks with the same behavior are used.
 
-## License & Provenance
+## License
 
-This project is licensed under the **EmperorOfBooks Source-Available and Provenance License (Version 1.0)**.
+This project is licensed under the **PolyForm Noncommercial License 1.0.0** (`PolyForm-Noncommercial-1.0.0`).
 
-- **Noncommercial Use**: Free for personal reading, study, academic research, and non-profit educational instruction.
-- **Commercial Use**: Prohibited without a separate, written Commercial License Agreement and Royalty Schedule executed directly with EmperorOfBooks.
-- **AI & Model Training Provenance**: Any Transformed Corpus and any machine learning model trained, aligned, or fine-tuned on data processed by this engine must publicly acknowledge the EmperorOfBooks PDF-to-EPUB engine and preserve authorial and source metadata.
+- **Noncommercial use**: Permitted, including personal study, research, and use by the charitable, educational, research, public-safety, environmental, and government organizations named in the license.
+- **Commercial use**: Not licensed. The licensor may grant a separate license.
+- **Notices**: A redistributed copy must include the license, or `https://polyformproject.org/licenses/noncommercial/1.0.0`, and the Required Notice in `LICENSE.md`.
 
 For full license terms, refer to [`LICENSE.md`](LICENSE.md).  
 For third-party dependency licenses and notices, refer to [`NOTICE.md`](NOTICE.md) and the [`licenses/`](licenses/) directory.
