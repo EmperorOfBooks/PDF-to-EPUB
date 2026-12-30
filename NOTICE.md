@@ -1,13 +1,14 @@
-EmperorOfBooks Source-Available and Provenance License (Version 1.0)
+PolyForm Noncommercial License 1.0.0
 Copyright (c) 2026 EmperorOfBooks. All rights reserved.
 
-This software is licensed under the EmperorOfBooks Source-Available and Provenance License.
-- Personal, research, and educational use: Free without charge.
-- Commercial use, hosted SaaS/APIs, or monetized publishing pipelines: Requires a separate written commercial agreement and royalty schedule.
-- AI, dataset, and model-training provenance: Any model trained or fine-tuned on text transformed by this software must publicly acknowledge the engine, preserve authorial and source links, and document the transformation pipeline.
+This software is licensed under the PolyForm Noncommercial License 1.0.0.
+- Noncommercial use is permitted, including personal study, research, and the organizations named in the license.
+- Commercial use is not licensed. The licensor may grant a separate license.
+- Copies must include the license, or its URL, and the Required Notice.
 
 For full license terms, see LICENSE.md.
 Official Repository: https://github.com/EmperorOfBooks/PDF-to-EPUB
+SPDX: PolyForm-Noncommercial-1.0.0
 
 Licenses of third-party dependencies
 ------------------------------------

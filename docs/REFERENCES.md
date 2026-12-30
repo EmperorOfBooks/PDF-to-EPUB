@@ -55,4 +55,4 @@ This project reviewed the reference systems proposed in the task and adopted or 
 
 ## License note
 
-The project is licensed under the EmperorOfBooks Source-Available and Provenance License (Version 1.0). Third-party dependencies include pypdfium2 (Apache-2.0 OR BSD-3-Clause), and Rust crates (PyO3, Rayon, Zip). See `LICENSE.md`, `NOTICE.md`, and `licenses/` for complete terms and third-party inventory.
+The project is licensed under the PolyForm Noncommercial License 1.0.0. Third-party dependencies include pypdfium2 (Apache-2.0 OR BSD-3-Clause), and Rust crates (PyO3, Rayon, Zip). See `LICENSE.md`, `NOTICE.md`, and `licenses/` for complete terms and third-party inventory.
