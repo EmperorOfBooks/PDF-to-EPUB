@@ -28,7 +28,7 @@ NOTE_MARKER_RE = re.compile(r"^(?:\[\d{1,3}\]|\d{1,3}|[*†‡§¶]{1,3})$")
 LEADING_MARKER_RE = re.compile(r"^(\[\d{1,3}\]|\d{1,3}(?!\d)|[*†‡§¶]{1,3})[\.\):]?\s*(?=\S)")
 ZERO_WIDTH_SPACE_RE = re.compile("\u200b+")
 ZERO_WIDTH_NONBREAK_RE = re.compile("[\u2060\ufeff\ufffe\uffff]")
-XML_INVALID_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_XML_INVALID = dict.fromkeys([*(c for c in range(0x20) if c not in (0x09, 0x0A, 0x0D)), *range(0xD800, 0xE000), 0xFFFE, 0xFFFF])
 
 MONO_NAME_HINTS = ("mono", "courier", "consolas", "menlo", "typewriter", "lucida console", "inconsolata", "source code")
 BOLD_NAME_HINTS = ("bold", "black", "heavy", "semibold", "demi")
@@ -36,7 +36,7 @@ ITALIC_NAME_HINTS = ("italic", "oblique", "slanted")
 
 
 def xml_safe(text: str) -> str:
-    return XML_INVALID_RE.sub("", text)
+    return text.translate(_XML_INVALID)
 
 
 def clean_source(text: str) -> str:
