@@ -8,7 +8,7 @@ from PIL import Image
 
 from pdf_to_epub.cleaner import FlowImageUnit, FlowTableUnit, FlowTextUnit
 from pdf_to_epub.office_extractor import OfficeExtractionError, OfficeExtractor
-from pdf_to_epub.router import DocumentRouter
+from pdf_to_epub import ConversionPipeline
 
 
 def make_docx(path):
@@ -35,11 +35,11 @@ def test_docx_extracts_semantic_blocks_and_embedded_images(tmp_path):
     assert any(isinstance(item, FlowImageUnit) and item.full_width for item in items)
 
 
-def test_router_dispatches_docx_to_office_extractor(tmp_path):
+def test_pipeline_dispatches_docx_to_office_extractor(tmp_path):
     source = tmp_path / "sample.docx"
     make_docx(source)
 
-    cleaned = DocumentRouter().extract(source)
+    cleaned = ConversionPipeline(source).extract()
 
     assert cleaned.chapters
     assert cleaned.chapters[0].items
@@ -64,7 +64,14 @@ def test_docx_extracts_table_in_document_order(tmp_path):
 
     assert len(tables) == 1
     assert tables[0].rows == (("Header A", "Header B"), ("Val 1", "Val 2"))
-    assert tables[0].has_header_row
+    assert not tables[0].has_header_row
+
+    from docx.oxml import OxmlElement
+
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    document.save(source)
+    cleaned = OfficeExtractor(source).extract()
+    assert [i.has_header_row for c in cleaned.chapters for i in c.items if isinstance(i, FlowTableUnit)] == [True]
 
 
 def test_doc_extraction_without_libreoffice_raises_clear_error(tmp_path, monkeypatch):

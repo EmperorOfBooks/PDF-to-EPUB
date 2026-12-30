@@ -1,25 +1,23 @@
 [build-system]
-requires = ["maturin>=1.8,<2.0"]
+requires = ["maturin>=1.9,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "pdf-to-epub"
-version = "0.1.0"
-description = "High-performance PDF and office documents to EPUB converter"
+version = "0.2.0"
+description = "Local converter from PDF and office documents to accessible EPUB 3"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "pypdfium2>=4.30.0",
-    "EbookLib>=0.18",
-    "pillow>=10.0.0",
+    "pypdfium2>=5.0",
+    "pillow>=10.1",
     "pyphen>=0.14.0",
     "ftfy>=6.2.0",
     "lxml>=5.2.0",
-    "pypandoc>=1.13",
-    "python-docx>=1.1.0",
-    "defusedxml>=0.7.1",
-    "maturin>=1.8,<2.0",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pyright>=1.1.380", "python-docx>=1.1.0", "maturin>=1.9,<2.0"]
 
 [project.scripts]
 pdf-to-epub = "pdf_to_epub.cli:main"
@@ -29,4 +27,12 @@ features = ["pyo3/extension-module"]
 module-name = "pdf_to_epub.pdf_to_epub_core"
 python-source = "."
 python-packages = ["pdf_to_epub"]
-include = ["*.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+
+[tool.pyright]
+include = ["pdf_to_epub", "tests", "scripts", "qa_loop.py", "run_broad_validation.py"]
+extraPaths = ["tests"]
+pythonVersion = "3.10"

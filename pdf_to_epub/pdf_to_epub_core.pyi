@@ -2,24 +2,27 @@
 
 from typing import Any
 
+_Limits = tuple[int, int, float, int]
+
 def sort_reading_order(
-    blocks: list[dict[str, Any]], page_width: float | None = None
+    blocks: list[dict[str, Any]], page_width: float | None = None, rtl: bool = False
 ) -> list[dict[str, Any]]: ...
-
 def detect_columns(
-    blocks: list[dict[str, Any]], page_width: float
+    blocks: list[dict[str, Any]], page_width: float, rtl: bool = False
 ) -> list[list[dict[str, Any]]]: ...
-
 def batch_sort_reading_order(
-    pages_blocks: list[list[dict[str, Any]]], page_width: float | None = None
+    pages_blocks: list[list[dict[str, Any]]],
+    page_width: float | None = None,
+    rtl: bool = False,
+    page_widths: list[float] | None = None,
 ) -> list[list[dict[str, Any]]]: ...
-
-def reconstruct_table_grid(
-    cells: list[dict[str, Any]], tolerance: float = 3.0
-) -> list[list[dict[str, Any]]]: ...
-
+def reconstruct_table_grid(cells: list[dict[str, Any]], tolerance: float = 3.0) -> list[list[dict[str, Any]]]: ...
 def build_epub_archive(
     manifest: list[tuple[str, bytes]],
     output_path: str,
     date_time: tuple[int, int, int, int, int, int] | None = None,
 ) -> None: ...
+def check_entry_path(name: str) -> None: ...
+def validate_zip(path: str, limits: _Limits | None = None) -> list[tuple[str, int]]: ...
+def read_zip(path: str, limits: _Limits | None = None) -> list[tuple[str, bytes]]: ...
+def extract_zip(path: str, dest: str, limits: _Limits | None = None) -> None: ...

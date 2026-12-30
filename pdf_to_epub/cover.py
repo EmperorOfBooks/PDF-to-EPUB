@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import io
 import re
-from dataclasses import dataclass
-from html import escape
+from dataclasses import dataclass, replace
+from html import escape as _escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
-from pdf_to_epub.inline import normalize_invisible_separators, strip_markup
+from pdf_to_epub.inline import normalize_invisible_separators, strip_markup, xml_safe
 
 if TYPE_CHECKING:  # pragma: no cover
     from pdf_to_epub.extractor import PageData
@@ -92,19 +92,21 @@ class CoverInfo:
     jpeg: bytes | None = None
     width: int = 0
     height: int = 0
+    text: str = ""
+    source: str = ""
 
     def to_report(self) -> dict[str, Any]:
         return {
             "classification": self.kind,
             "confidence": self.confidence,
             "page_number": self.page_number,
+            "source": self.source,
             "candidates": [decision.to_dict() for decision in self.decisions],
         }
 
 
 def compute_visual_stats(page) -> PageVisualStats:
     """Measure image and background coverage using pypdfium2 page primitives."""
-    from PIL import Image
     import pypdfium2 as pdfium
 
     page_width, page_height = page.get_size()
@@ -116,7 +118,7 @@ def compute_visual_stats(page) -> PageVisualStats:
             image_area = max(image_area, abs(x1 - x0) * abs(y1 - y0))
     except Exception:
         pass
-    gray = page.render(scale=0.25, grayscale=True).to_pil().convert("L")
+    gray = page.render(scale=0.25, grayscale=True).to_pil().convert("L")  # pyright: ignore[reportArgumentType]
     histogram = gray.histogram()
     total = sum(histogram) or 1
     nonwhite = sum(histogram[:NONWHITE_LUMA]) / total
@@ -188,9 +190,30 @@ class CoverDetection:
 
 
 def detect_cover(pages: Sequence["PageData"]) -> CoverDetection:
+    """Find a graphic cover and a title page among the leading pages.
+
+    A candidate only counts while every earlier page is blank or is the cover,
+    and only when some later page carries content, so a one-page document or
+    an interior illustration is never taken out of the body.
+    """
+    from pdf_to_epub.language import is_chapter_heading
+
     decisions = [decision for page in pages[:CANDIDATE_PAGES] if (decision := decide_page(page)) is not None]
-    cover = next((d for d in decisions if d.kind == COVER_IMAGE), None)
-    title = next((d for d in decisions if d.kind == TITLE_PAGE and (cover is None or d.page_number > cover.page_number)), None)
+    by_page = {d.page_number: d for d in decisions}
+    last_content = max((p.page_number for p in pages if p.text_blocks or p.tables), default=0)
+    cover = title = None
+    for page in pages[:CANDIDATE_PAGES]:
+        decision = by_page.get(page.page_number)
+        if decision is None or page.page_number >= last_content or page.tables:
+            break
+        if decision.kind == COVER_IMAGE and cover is None and title is None:
+            cover = decision
+            continue
+        if decision.kind == TITLE_PAGE and not any(is_chapter_heading(b.text) for b in page.text_blocks):
+            title = decision
+            break
+        if page.text_blocks:
+            break
     if cover is None and title is None:
         return CoverDetection(CoverInfo(NONE, 0.0, None, tuple(decisions)), None, None)
     primary = cover or title
@@ -207,6 +230,8 @@ def parse_title_page(page: "PageData") -> TitlePage:
     """Map a typographic title page onto title / subtitle / author / imprint roles."""
     lines: list[tuple[str, float, float]] = []
     for block in page.text_blocks:
+        if not block.lines and block.text.strip():
+            lines.append((" ".join(strip_markup(block.text).split()), round(block.max_font_size * 2) / 2, block.bbox[1]))
         for line in block.lines:
             text = " ".join(normalize_invisible_separators(strip_markup(line.text)).split())
             if text:
@@ -216,8 +241,12 @@ def parse_title_page(page: "PageData") -> TitlePage:
     if not lines:
         return TitlePage(page.page_number, "")
 
-    imprints = [text for text, size, y in lines if y > page.height * 0.78 or (_IMPRINT_RE.search(text) and y > page.height * 0.5)]
-    rest = [item for item in lines if item[0] not in imprints]
+    def is_imprint(item) -> bool:
+        text, _, y = item
+        return y > page.height * 0.78 or bool(_IMPRINT_RE.search(text) and y > page.height * 0.5)
+
+    imprints = [item[0] for item in lines if is_imprint(item)]
+    rest = [item for item in lines if not is_imprint(item)]
     if not rest:
         rest, imprints = lines, []
     sizes = sorted({size for _, size, _ in rest}, reverse=True)
@@ -245,22 +274,10 @@ def parse_title_page(page: "PageData") -> TitlePage:
     )
 
 
-def render_cover_jpeg(pdf_path: str | Path, page_number: int) -> tuple[bytes, int, int]:
-    """Render a PDF page as an sRGB JPEG that fits the 1600x2560 target box."""
+def _encode_cover(image) -> tuple[bytes, int, int]:
     from PIL import Image, ImageOps
-    import pypdfium2 as pdfium
 
-    document = pdfium.PdfDocument(str(pdf_path))
-    try:
-        page = document[page_number - 1]
-        try:
-            width, height = page.get_size()
-            zoom = min(COVER_TARGET_SIZE[0] / width, COVER_TARGET_SIZE[1] / height)
-            image = page.render(scale=zoom).to_pil().convert("RGB")
-        finally:
-            page.close()
-    finally:
-        document.close()
+    image = image.convert("RGB")
     if image.width > COVER_TARGET_SIZE[0] or image.height > COVER_TARGET_SIZE[1]:
         image = ImageOps.contain(image, COVER_TARGET_SIZE, method=Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", COVER_TARGET_SIZE, "white")
@@ -270,10 +287,69 @@ def render_cover_jpeg(pdf_path: str | Path, page_number: int) -> tuple[bytes, in
     return buffer.getvalue(), canvas.width, canvas.height
 
 
+def render_cover_jpeg(pdf_path: str | Path, page_number: int, password: str | None = None) -> tuple[bytes, int, int]:
+    """Render a PDF page as an sRGB JPEG that fits the 1600x2560 target box."""
+    import pypdfium2 as pdfium
+
+    document = pdfium.PdfDocument(str(pdf_path), password=password) if password else pdfium.PdfDocument(str(pdf_path))
+    try:
+        page = document[page_number - 1]
+        try:
+            width, height = page.get_size()
+            zoom = min(COVER_TARGET_SIZE[0] / width, COVER_TARGET_SIZE[1] / height)
+            image = page.render(scale=zoom).to_pil().convert("RGB")  # pyright: ignore[reportArgumentType]
+        finally:
+            page.close()
+    finally:
+        document.close()
+    return _encode_cover(image)
+
+
+def attach_cover_image(info: CoverInfo, pages: Sequence["PageData"], source_path: str | None, password: str | None = None) -> CoverInfo:
+    """Fill ``CoverInfo.jpeg`` for a detected graphic cover."""
+    if info.kind != COVER_IMAGE or info.page_number is None:
+        return info
+    page = next(p for p in pages if p.page_number == info.page_number)
+    text = " ".join(" ".join(strip_markup(b.text).split()) for b in page.text_blocks)
+    rendered = None
+    if source_path and Path(source_path).is_file():
+        rendered = render_cover_jpeg(source_path, info.page_number, password)
+    elif page.images:
+        largest = max(page.images, key=lambda i: (i.bbox[2] - i.bbox[0]) * (i.bbox[3] - i.bbox[1]))
+        try:
+            rendered = load_cover_image(largest.image_bytes)
+        except ValueError:
+            rendered = None
+    if rendered is None:
+        return info
+    jpeg, width, height = rendered
+    return replace(info, jpeg=jpeg, width=width, height=height, text=text, source="rendered")
+
+
+def load_cover_image(source: str | Path | bytes) -> tuple[bytes, int, int]:
+    """Normalize a user-supplied cover to an sRGB JPEG, keeping its aspect ratio."""
+    from PIL import Image, ImageOps
+
+    from pdf_to_epub.errors import MetadataError
+
+    try:
+        with Image.open(io.BytesIO(source) if isinstance(source, bytes) else source) as opened:
+            image = ImageOps.exif_transpose(opened).convert("RGB")
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise MetadataError(f"Cannot read cover image: {error}") from None
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=92)
+    return buffer.getvalue(), image.width, image.height
+
+
+def escape(text: str) -> str:
+    return _escape(xml_safe(text))
+
+
 def _wrap(text: str, limit: int) -> list[str]:
     lines: list[str] = []
     current = ""
-    for word in text.split():
+    for word in (w[i:i + limit] for w in text.split() for i in range(0, len(w), limit)):
         candidate = f"{current} {word}".strip()
         if len(candidate) > limit and current:
             lines.append(current)
@@ -289,7 +365,7 @@ def synthesize_cover_svg(title: str, author: str = "", subtitle: str = "") -> by
     """Typographic SVG cover used as the shelf thumbnail when no graphic cover exists."""
     width, height = COVER_TARGET_SIZE
     title_lines = _wrap(title or "Untitled", 18)[:6]
-    size = 190 if len(title_lines) <= 3 else 150
+    size = 150 if len(title_lines) <= 3 else 130
     y = 900 - (len(title_lines) - 1) * size * 0.6
     parts = [
         '<?xml version="1.0" encoding="utf-8"?>',
@@ -306,6 +382,7 @@ def synthesize_cover_svg(title: str, author: str = "", subtitle: str = "") -> by
         for index, line in enumerate(_wrap(subtitle, 34)[:3]):
             parts.append(f'<text x="{width // 2}" y="{next_y + index * 100}" font-size="80" font-style="italic">{escape(line)}</text>')
     if author:
-        parts.append(f'<text x="{width // 2}" y="{height - 360}" font-size="100">{escape(author)}</text>')
+        for index, line in enumerate(_wrap(author, 28)[:2]):
+            parts.append(f'<text x="{width // 2}" y="{height - 360 + index * 110}" font-size="90">{escape(line)}</text>')
     parts.append("</g></svg>")
     return "".join(parts).encode("utf-8")

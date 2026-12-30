@@ -1,202 +1,225 @@
-"""Bridge module between Python and the Rust native acceleration core (pdf_to_epub_core).
+"""Bridge to the Rust core (``pdf_to_epub.pdf_to_epub_core``).
 
-Exposes high-performance spatial layout, table grid reconstruction, and safe EPUB
-container packaging with type-annotated pure-Python fallbacks.
+Every public function dispatches to Rust when the extension is built. The
+``_py_*`` functions mirror ``src/geometry.rs`` for unbuilt checkouts.
 """
 
 from __future__ import annotations
 
-import os
-import zipfile
-from collections import defaultdict
+import bisect
+import math
 from typing import Any
 
+from pdf_to_epub.archive_security import build_epub_archive, read_zip_archive, validate_zip_archive
+
+__all__ = [
+    "batch_sort_reading_order",
+    "build_epub_archive",
+    "detect_columns",
+    "is_rust_available",
+    "read_zip_archive",
+    "reconstruct_table_grid",
+    "sort_reading_order",
+    "validate_zip_archive",
+]
+
 try:
-    import pdf_to_epub.pdf_to_epub_core as _core  # pyright: ignore[reportMissingModuleSource]
+    from pdf_to_epub import pdf_to_epub_core as _core  # pyright: ignore[reportMissingModuleSource]
+except ImportError:  # pragma: no cover
+    _core = None  # type: ignore[assignment]
 
-    HAS_RUST_CORE = True
-except ImportError:
-    try:
-        import pdf_to_epub_core as _core  # pyright: ignore[reportMissingImports]
-
-        HAS_RUST_CORE = True
-    except ImportError:
-        _core = None
-        HAS_RUST_CORE = False
+Block = dict[str, Any]
+Box = tuple[float, float, float, float]
+Group = tuple[float, float, list[int]]
+_MAX_DEPTH = 24
 
 
 def is_rust_available() -> bool:
-    """Check if the native Rust extension is loaded and available."""
-    return HAS_RUST_CORE and _core is not None
+    return _core is not None
 
 
-def _get_bbox(block: dict[str, Any]) -> tuple[float, float, float, float]:
-    if "bbox" in block:
-        b = block["bbox"]
-        return float(b[0]), float(b[1]), float(b[2]), float(b[3])
-    x0 = float(block.get("x0", 0.0))
-    y0 = float(block.get("y0", 0.0))
-    x1 = float(block.get("x1", x0))
-    y1 = float(block.get("y1", y0))
-    return x0, y0, x1, y1
+def _get_bbox(block: Block) -> Box:
+    raw = block.get("bbox")
+    if raw is None:
+        x0, y0 = float(block.get("x0", 0.0)), float(block.get("y0", 0.0))
+        raw = (x0, y0, block.get("x1", x0), block.get("y1", y0))
+    x0, y0, x1, y1 = (float(v) if math.isfinite(float(v)) else 0.0 for v in list(raw)[:4])
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
 
-def _py_detect_columns(blocks: list[dict[str, Any]], page_width: float) -> list[list[dict[str, Any]]]:
-    non_empty = [b for b in blocks if str(b.get("text", "")).strip()]
-    if not non_empty:
-        return [sorted(blocks, key=lambda b: (_get_bbox(b)[1], _get_bbox(b)[0]))]
+class _Layout:
+    def __init__(self, boxes: list[Box], width: float | None, rtl: bool) -> None:
+        self.b = boxes
+        self.rtl = rtl
+        if width is not None and math.isfinite(width) and width > 0:
+            self.width = float(width)
+        else:
+            self.width = max((b[2] for b in boxes), default=612.0) if boxes else 612.0
+            self.width = max(self.width, 0.0)
 
-    widths = [_get_bbox(b)[2] - _get_bbox(b)[0] for b in non_empty]
-    if any(w > page_width * 0.55 for w in widths):
-        return [sorted(blocks, key=lambda b: (_get_bbox(b)[1], _get_bbox(b)[0]))]
+    def lead(self, i: int) -> float:
+        return -self.b[i][2] if self.rtl else self.b[i][0]
 
-    left_edges = sorted({_get_bbox(b)[0] for b in non_empty})
-    if len(left_edges) < 2 or (left_edges[-1] - left_edges[0]) < max(80.0, page_width * 0.12):
-        return [sorted(blocks, key=lambda b: (_get_bbox(b)[1], _get_bbox(b)[0]))]
+    def w(self, i: int) -> float:
+        return self.b[i][2] - self.b[i][0]
 
-    split = (left_edges[0] + left_edges[-1]) / 2.0
-    col0 = [b for b in blocks if _get_bbox(b)[0] < split]
-    col1 = [b for b in blocks if _get_bbox(b)[0] >= split]
+    def rows(self, idx: list[int]) -> list[int]:
+        ordered = sorted(idx, key=lambda i: (self.b[i][1], self.lead(i), i))
+        out: list[int] = []
+        start = 0
+        while start < len(ordered):
+            first = self.b[ordered[start]]
+            end = start + 1
+            while end < len(ordered):
+                nxt = self.b[ordered[end]]
+                overlap = min(first[3], nxt[3]) - nxt[1]
+                shorter = min(first[3] - first[1], nxt[3] - nxt[1])
+                if shorter > 0 and overlap >= shorter * 0.5:
+                    end += 1
+                else:
+                    break
+            out.extend(sorted(ordered[start:end], key=lambda i: (self.lead(i), self.b[i][1], i)))
+            start = end
+        return out
 
-    col0_sorted = sorted(col0, key=lambda b: (_get_bbox(b)[1], _get_bbox(b)[0]))
-    col1_sorted = sorted(col1, key=lambda b: (_get_bbox(b)[1], _get_bbox(b)[0]))
-
-    return [col0_sorted, col1_sorted]
-
-
-def _py_sort_reading_order(blocks: list[dict[str, Any]], page_width: float | None = None) -> list[dict[str, Any]]:
-    if not blocks:
-        return []
-    width = page_width if page_width is not None else max((_get_bbox(b)[2] for b in blocks), default=612.0)
-    columns = _py_detect_columns(blocks, width)
-    ordered: list[dict[str, Any]] = []
-    for col in columns:
-        ordered.extend(col)
-    return ordered
-
-
-def _py_reconstruct_table_grid(cells: list[dict[str, Any]], tolerance: float = 3.0) -> list[list[dict[str, Any]]]:
-    if not cells:
-        return []
-
-    tol = max(0.1, tolerance)
-    x_coords: list[float] = []
-    y_coords: list[float] = []
-    for c in cells:
-        x0, y0, x1, y1 = _get_bbox(c)
-        x_coords.extend([x0, x1])
-        y_coords.extend([y0, y1])
-
-    def snap(coords: list[float]) -> list[float]:
-        sorted_coords = sorted(coords)
-        snapped: list[float] = []
-        cluster: list[float] = [sorted_coords[0]]
-        for val in sorted_coords[1:]:
-            mean = sum(cluster) / len(cluster)
-            if abs(val - mean) <= tol:
-                cluster.append(val)
+    def split(self, idx: list[int]) -> list[Group]:
+        gap = max(8.0, self.width * 0.015)
+        groups: list[Group] = []
+        for i in sorted(idx, key=lambda i: (self.b[i][0], self.b[i][2], i)):
+            x0, x1 = self.b[i][0], self.b[i][2]
+            if groups and x0 - groups[-1][1] < gap:
+                left, right, members = groups[-1]
+                members.append(i)
+                groups[-1] = (left, max(right, x1), members)
             else:
-                snapped.append(mean)
-                cluster = [val]
-        if cluster:
-            snapped.append(sum(cluster) / len(cluster))
-        return snapped
+                groups.append((x0, x1, [i]))
+        return groups
 
-    x_snapped = snap(x_coords)
-    y_snapped = snap(y_coords)
+    def span(self, idx: list[int]) -> tuple[float, float]:
+        return min(self.b[i][1] for i in idx), max(self.b[i][3] for i in idx)
 
-    def closest(boundaries: list[float], val: float) -> int:
-        return min(range(len(boundaries)), key=lambda i: abs(boundaries[i] - val))
+    def plausible(self, groups: list[Group], strict: bool) -> bool:
+        if len(groups) < 2 or any(g[1] - g[0] < self.width * 0.08 for g in groups):
+            return False
+        if not strict:
+            return True
+        spans = [self.span(g[2]) for g in groups]
+        return all(min(a[1], b[1]) - max(a[0], b[0]) > 0 for a, b in zip(spans, spans[1:])) and any(
+            len(g[2]) >= 2 for g in groups
+        )
 
-    rows_map: dict[int, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
-    for c in cells:
-        x0, y0, x1, y1 = _get_bbox(c)
-        col_start = closest(x_snapped, x0)
-        col_end = max(col_start + 1, closest(x_snapped, x1))
-        row_start = closest(y_snapped, y0)
-        row_end = max(row_start + 1, closest(y_snapped, y1))
+    def order(self, idx: list[int], depth: int, out: list[int]) -> None:
+        if len(idx) <= 1 or depth > _MAX_DEPTH:
+            out.extend(self.rows(idx))
+            return
+        groups = self.split(idx)
+        if self.plausible(groups, depth > 0):
+            for group in reversed(groups) if self.rtl else groups:
+                self.order(group[2], depth + 1, out)
+            return
+        narrow = [i for i in idx if self.w(i) <= self.width * 0.5]
+        candidates = self.split(narrow)
+        if len(narrow) < len(idx) and len(candidates) >= 2:
+            cuts = [(a[1] + b[0]) / 2.0 for a, b in zip(candidates, candidates[1:])]
+            band: list[int] = []
+            for i in sorted(idx, key=lambda i: (self.b[i][1], self.lead(i), i)):
+                if any(self.b[i][0] < c < self.b[i][2] for c in cuts):
+                    if band:
+                        self.order(band, depth + 1, out)
+                    band = []
+                    out.append(i)
+                else:
+                    band.append(i)
+            if band:
+                self.order(band, depth + 1, out)
+            return
+        out.extend(self.rows(idx))
 
-        c["row"] = row_start
-        c["col"] = col_start
-        c["colspan"] = max(1, col_end - col_start)
-        c["rowspan"] = max(1, row_end - row_start)
-
-        rows_map[row_start].append((col_start, c))
-
-    grid: list[list[dict[str, Any]]] = []
-    for row_idx in sorted(rows_map.keys()):
-        row_cells = [cell for _, cell in sorted(rows_map[row_idx], key=lambda x: x[0])]
-        grid.append(row_cells)
-    return grid
-
-
-def _py_build_epub_archive(
-    manifest: list[tuple[str, bytes]],
-    output_path: str,
-    date_time: tuple[int, int, int, int, int, int] | None = None,
-) -> None:
-    for name, _ in manifest:
-        if not name or name.startswith(("/", "\\")) or ".." in name.replace("\\", "/").split("/"):
-            raise ValueError(f"Directory traversal attempt in archive entry: {name}")
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    with zipfile.ZipFile(output_path, "w") as archive:
-        mimetype_content = b"application/epub+zip"
-        other_entries: list[tuple[str, bytes]] = []
-        for name, content in manifest:
-            if name == "mimetype":
-                mimetype_content = content
-            else:
-                other_entries.append((name, content))
-
-        info = zipfile.ZipInfo("mimetype", date_time=date_time or (1980, 1, 1, 0, 0, 0))
-        info.compress_type = zipfile.ZIP_STORED
-        archive.writestr(info, mimetype_content)
-
-        for name, content in other_entries:
-            entry = zipfile.ZipInfo(name, date_time=date_time or (1980, 1, 1, 0, 0, 0))
-            is_image = any(name.endswith(ext) for ext in (".png", ".jpg", ".jpeg"))
-            entry.compress_type = zipfile.ZIP_STORED if is_image else zipfile.ZIP_DEFLATED
-            archive.writestr(entry, content)
+    def columns(self) -> list[list[int]]:
+        idx = list(range(len(self.b)))
+        groups = self.split(idx)
+        if not self.plausible(groups, False):
+            groups = self.split([i for i in idx if self.w(i) <= self.width * 0.5])
+            if not self.plausible(groups, True):
+                return [self.rows(idx)]
+            for i in idx:
+                if self.w(i) > self.width * 0.5:
+                    k = max((n for n, g in enumerate(groups) if g[0] <= self.b[i][0]), default=0)
+                    groups[k][2].append(i)
+        return [self.rows(g[2]) for g in (reversed(groups) if self.rtl else groups)]
 
 
-def sort_reading_order(blocks: list[dict[str, Any]], page_width: float | None = None) -> list[dict[str, Any]]:
-    """Sort text blocks in natural multi-column reading order."""
-    if HAS_RUST_CORE and _core is not None:
-        return _core.sort_reading_order(blocks, page_width)
-    return _py_sort_reading_order(blocks, page_width)
+def _py_sort_reading_order(blocks: list[Block], page_width: float | None = None, rtl: bool = False) -> list[Block]:
+    out: list[int] = []
+    _Layout([_get_bbox(b) for b in blocks], page_width, rtl).order(list(range(len(blocks))), 0, out)
+    return [blocks[i] for i in out]
 
 
-def detect_columns(blocks: list[dict[str, Any]], page_width: float) -> list[list[dict[str, Any]]]:
-    """Detect columns and partition blocks into ordered column groups."""
-    if HAS_RUST_CORE and _core is not None:
-        return _core.detect_columns(blocks, page_width)
-    return _py_detect_columns(blocks, page_width)
+def _py_detect_columns(blocks: list[Block], page_width: float, rtl: bool = False) -> list[list[Block]]:
+    return [[blocks[i] for i in col] for col in _Layout([_get_bbox(b) for b in blocks], page_width, rtl).columns()]
+
+
+def _snap(coords: list[float], tol: float) -> list[float]:
+    out: list[float] = []
+    total, n = 0.0, 0
+    for value in sorted(coords):
+        if n and abs(value - total / n) > tol:
+            out.append(total / n)
+            total, n = 0.0, 0
+        total += value
+        n += 1
+    if n:
+        out.append(total / n)
+    return out
+
+
+def _closest(bounds: list[float], value: float) -> int:
+    k = bisect.bisect_left(bounds, value)
+    if k == 0:
+        return 0
+    return k - 1 if k == len(bounds) or value - bounds[k - 1] <= bounds[k] - value else k
+
+
+def _py_reconstruct_table_grid(cells: list[Block], tolerance: float = 3.0) -> list[list[Block]]:
+    tol = tolerance if tolerance > 0 else 3.0
+    boxes = [_get_bbox(c) for c in cells]
+    xs = _snap([v for b in boxes for v in (b[0], b[2])], tol)
+    ys = _snap([v for b in boxes for v in (b[1], b[3])], tol)
+    rows: dict[int, list[Block]] = {}
+    for cell, (x0, y0, x1, y1) in zip(cells, boxes):
+        col, row = _closest(xs, x0), _closest(ys, y0)
+        cell.update(row=row, col=col, rowspan=max(1, _closest(ys, y1) - row), colspan=max(1, _closest(xs, x1) - col))
+        rows.setdefault(row, []).append(cell)
+    return [sorted(rows[r], key=lambda c: c["col"]) for r in sorted(rows)]
+
+
+def sort_reading_order(blocks: list[Block], page_width: float | None = None, rtl: bool = False) -> list[Block]:
+    """Order blocks column by column; ``rtl`` reads the rightmost column first."""
+    if _core is not None:
+        return _core.sort_reading_order(blocks, page_width, rtl)
+    return _py_sort_reading_order(blocks, page_width, rtl)
+
+
+def detect_columns(blocks: list[Block], page_width: float, rtl: bool = False) -> list[list[Block]]:
+    if _core is not None:
+        return _core.detect_columns(blocks, page_width, rtl)
+    return _py_detect_columns(blocks, page_width, rtl)
 
 
 def batch_sort_reading_order(
-    pages_blocks: list[list[dict[str, Any]]], page_width: float | None = None
-) -> list[list[dict[str, Any]]]:
-    """Sort blocks across multiple document pages concurrently using Rayon."""
-    if HAS_RUST_CORE and _core is not None:
-        return _core.batch_sort_reading_order(pages_blocks, page_width)
-    return [sort_reading_order(page, page_width) for page in pages_blocks]
+    pages_blocks: list[list[Block]],
+    page_width: float | None = None,
+    rtl: bool = False,
+    page_widths: list[float] | None = None,
+) -> list[list[Block]]:
+    """Order every page of a document in one call (parallel in Rust)."""
+    if _core is not None:
+        return _core.batch_sort_reading_order(pages_blocks, page_width, rtl, page_widths)
+    widths: list[float | None] = list(page_widths) if page_widths else [page_width] * len(pages_blocks)
+    return [_py_sort_reading_order(page, w, rtl) for page, w in zip(pages_blocks, widths)]
 
 
-def reconstruct_table_grid(cells: list[dict[str, Any]], tolerance: float = 3.0) -> list[list[dict[str, Any]]]:
-    """Reconstruct table row/col grid and spans from bounding box coordinates."""
-    if HAS_RUST_CORE and _core is not None:
+def reconstruct_table_grid(cells: list[Block], tolerance: float = 3.0) -> list[list[Block]]:
+    if _core is not None:
         return _core.reconstruct_table_grid(cells, tolerance)
     return _py_reconstruct_table_grid(cells, tolerance)
-
-
-def build_epub_archive(
-    manifest: list[tuple[str, bytes]],
-    output_path: str,
-    date_time: tuple[int, int, int, int, int, int] | None = None,
-) -> None:
-    """Build an OCF-compliant EPUB container ZIP archive."""
-    if HAS_RUST_CORE and _core is not None:
-        _core.build_epub_archive(manifest, str(output_path), date_time)
-    else:
-        _py_build_epub_archive(manifest, output_path, date_time)

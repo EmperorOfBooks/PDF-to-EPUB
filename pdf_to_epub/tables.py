@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -16,7 +17,7 @@ MIN_COLS = 2
 MIN_FILLED_RATIO = 0.5
 WS_MIN_ROWS = 3
 WS_MIN_COLS = 3
-WS_MAX_WORDS_PER_CELL = 6.0
+WS_MAX_WORDS_PER_CELL = 4.0
 WS_ROW_TOLERANCE = 3.0
 WS_ANCHOR_TOLERANCE = 5.0
 
@@ -64,7 +65,7 @@ def detect_ruled_tables(page, words: Sequence[tuple] = ()) -> list[DetectedTable
         return [sum(group) / len(group) for group in groups]
 
     ys, xs = coordinates(horizontal, 2), coordinates(vertical, 2)
-    if len(ys) < MIN_ROWS + 1 or len(xs) < MIN_COLS + 1:
+    if len(ys) < MIN_ROWS + 1 or len(xs) < MIN_COLS + 1 or len(ys) * len(xs) > 5000:
         return []
 
     def crosses_h(y: float, x: float) -> bool:
@@ -77,17 +78,19 @@ def detect_ruled_tables(page, words: Sequence[tuple] = ()) -> list[DetectedTable
     if len(intersections) < len(xs) * len(ys) * 0.6:
         return []
     table_bbox = (min(xs), min(ys), max(xs), max(ys))
-    rows: list[tuple[str, ...]] = []
-    for top, bottom in zip(ys, ys[1:]):
-        cells = []
-        for left, right in zip(xs, xs[1:]):
-            cell_words = [
-                str(word[4])
-                for word in words
-                if left <= (word[0] + word[2]) / 2 <= right and top <= (word[1] + word[3]) / 2 <= bottom
-            ]
-            cells.append(_clean_cell(" ".join(cell_words)))
-        rows.append(tuple(cells))
+    cells = [
+        {"bbox": (left, top, right, bottom), "words": []}
+        for top, bottom in zip(ys, ys[1:])
+        for left, right in zip(xs, xs[1:])
+    ]
+    grid = reconstruct_table_grid(cells, 3.0)
+    for word in words:
+        cx, cy = (word[0] + word[2]) / 2, (word[1] + word[3]) / 2
+        if xs[0] <= cx <= xs[-1] and ys[0] <= cy <= ys[-1]:
+            r = min(bisect.bisect_right(ys, cy) - 1, len(ys) - 2)
+            c = min(bisect.bisect_right(xs, cx) - 1, len(xs) - 2)
+            cells[r * (len(xs) - 1) + c]["words"].append(str(word[4]))
+    rows = [tuple(_clean_cell(" ".join(cell["words"])) for cell in row) for row in grid]
     if len(rows) < MIN_ROWS or sum(bool(cell) for row in rows for cell in row) / (len(rows) * len(xs[:-1])) < MIN_FILLED_RATIO:
         return []
     return [
@@ -174,19 +177,28 @@ def _build_whitespace_table(run) -> DetectedTable | None:
     strong = sorted(sum(a) / len(a) for a in anchors if len(a) >= max(WS_MIN_ROWS, 0.6 * len(run)))
     if len(strong) < WS_MIN_COLS:
         return None
-    rows: list[tuple[str, ...]] = []
     word_total = cell_total = 0
-    for _, _, cells in run:
-        row = [""] * len(strong)
+    right_edge = max(max(c[1] for _, _, cells in run for c in cells), strong[-1] + 10)
+    edges = [*strong, right_edge]
+    placed = []
+    for index, (_, _, cells) in enumerate(run):
         for x0, _, text, word_count in cells:
             column = max((i for i, anchor in enumerate(strong) if anchor <= x0 + WS_ANCHOR_TOLERANCE), default=0)
-            row[column] = f"{row[column]} {text}".strip()
+            placed.append({"bbox": (edges[column], index * 10.0, edges[column + 1], index * 10.0 + 10), "text": text})
             word_total += word_count
             cell_total += 1
+    rows: list[tuple[str, ...]] = []
+    for grid_row in reconstruct_table_grid(placed, 1.0):
+        row = [""] * len(strong)
+        for cell in grid_row:
+            row[cell["col"]] = f"{row[cell['col']]} {cell['text']}".strip()
         rows.append(tuple(row))
     if cell_total == 0 or word_total / cell_total > WS_MAX_WORDS_PER_CELL:
         return None
     if sum(1 for row in rows for cell in row if cell) / (len(rows) * len(strong)) < 0.6:
+        return None
+    # Long runs of purely alphabetic cells are more likely multi-column prose.
+    if len(rows) > 8 and not any(ch.isdigit() for row in rows for cell in row for ch in cell):
         return None
     bbox = (
         min(cells[0][0] for _, _, cells in run),

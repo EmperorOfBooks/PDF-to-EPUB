@@ -60,18 +60,3 @@ def test_image_retention_matches_source_pdf(book_fixture):
         if getattr(item, 'kind', None) == 'image'
     )
     assert epub_images >= max(1, int(source_images * 0.9))
-
-
-@pytest.mark.skip(reason="Synthetic corpus coverage is still pending before Phase 2 begins.")
-def test_synthetic_corpus_covers_multicolumn_and_ocr_edge_cases():
-    assert True
-
-
-@pytest.mark.skip(reason="Ace EPUB accessibility validation is still pending before Phase 2 begins.")
-def test_ace_a11y_gate_for_epub3_semantics():
-    assert True
-
-
-@pytest.mark.skip(reason="Playwright overflow guard is still pending before Phase 2 begins.")
-def test_playwright_overflow_guard_for_screenshots():
-    assert True

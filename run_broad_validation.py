@@ -42,13 +42,13 @@ def run_case(name: str, pdf_path: Path) -> None:
         '--input', str(pdf_path),
         '--output', str(epub_path),
     ], cwd=str(ROOT), capture_output=True, text=True)
-    print(f'[{name}] main.py rc={result.returncode}')
+    print(f'[{name}] pdf-to-epub rc={result.returncode}')
     if result.stdout:
         print(result.stdout.strip())
     if result.stderr:
         print(result.stderr.strip())
     if result.returncode != 0:
-        raise RuntimeError(f'[{name}] main.py failed')
+        raise RuntimeError(f'[{name}] pdf-to-epub failed')
 
     check = subprocess.run(ensure_epubcheck() + [str(epub_path)], cwd=str(ROOT), capture_output=True, text=True)
     print(f'[{name}] epubcheck rc={check.returncode}')

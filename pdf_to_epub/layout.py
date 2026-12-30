@@ -1,25 +1,25 @@
+"""Page geometry: font statistics, margin furniture and reading order."""
+
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from math import ceil
 from statistics import median
 from typing import Iterable, Sequence
 
+from pdf_to_epub import rust_bridge
 from pdf_to_epub.config import (
     HEADER_FOOTER_MARGIN_RATIO,
     HEADER_REPEAT_RATIO,
-    MARGIN_ARTIFACT_BOTTOM_RATIO,
-    MARGIN_ARTIFACT_TOP_RATIO,
     MIN_HEADER_REPEAT_COUNT,
-    XY_CUT_MIN_BAND_GAP,
-    XY_CUT_MIN_GUTTER,
+    PAGE_NUMBER_MARGIN_RATIO,
+    PAGE_NUMBER_PATTERN,
 )
 from pdf_to_epub.extractor import PageData, TextBlockData
-from pdf_to_epub.rust_bridge import batch_sort_reading_order, detect_columns, sort_reading_order
 
-
-WATERMARK_FONT_SIZE_MULTIPLIER = 3.0
+BBox = tuple[float, float, float, float]
 
 
 @dataclass(frozen=True)
@@ -28,133 +28,89 @@ class LayoutStats:
     median_line_height: float
 
 
+def in_band(bbox: BBox, page_height: float, ratio: float) -> bool:
+    return bbox[3] <= page_height * ratio or bbox[1] >= page_height * (1.0 - ratio)
+
+
 class LayoutAnalyzer:
-    """Geometry-only analysis for PDF pages.
-
-    Text semantics stay in the cleaner; this class owns reusable page geometry
-    such as font statistics, recurring margin bands, and column ordering.
-    """
-
     def analyze(self, document_pages: Iterable[PageData]) -> LayoutStats:
-        sizes: list[float] = []
-        line_heights: list[float] = []
+        sizes: Counter[float] = Counter()
+        heights: list[float] = []
         for page in document_pages:
             for block in page.text_blocks:
+                if not block.lines and block.max_font_size > 0:
+                    sizes[round(block.max_font_size, 1)] += max(1, len(block.text))
                 for line in block.lines:
-                    height = line.bbox[3] - line.bbox[1]
-                    if height > 0:
-                        line_heights.append(height)
+                    if line.bbox[3] > line.bbox[1]:
+                        heights.append(line.bbox[3] - line.bbox[1])
                     for span in line.spans:
                         if span.text.strip() and span.size > 0:
-                            sizes.append(round(span.size, 1))
+                            sizes[round(span.size, 1)] += len(span.text.strip())
+                    if not line.spans and block.max_font_size > 0:
+                        sizes[round(block.max_font_size, 1)] += max(1, len(line.text))
         return LayoutStats(
-            body_font_size=float(Counter(sizes).most_common(1)[0][0]) if sizes else 12.0,
-            median_line_height=float(median(line_heights)) if line_heights else 12.0,
+            float(sizes.most_common(1)[0][0]) if sizes else 12.0,
+            float(median(heights)) if heights else 12.0,
+        )
+
+    @staticmethod
+    def furniture_key(text: str) -> str:
+        """Running heads often embed the page number, so digits are folded."""
+        return re.sub(r"\d+", "#", " ".join(text.split()).casefold())
+
+    def is_furniture_candidate(self, page: PageData, block: TextBlockData, body: float) -> bool:
+        return (
+            len(block.lines) <= 2
+            and len(block.text) <= 120
+            and block.max_font_size <= body * 1.1
+            and in_band(block.bbox, page.height, HEADER_FOOTER_MARGIN_RATIO)
         )
 
     def repeated_margin_texts(self, document_pages: Iterable[PageData], body_font_size: float | None = None) -> set[str]:
-        """Repeated boilerplate text: classic header/footer margin bands, plus
-        oversized repeated watermark text (e.g. a diagonal "PROOF" stamp) that
-        spans well outside the margin bands but recurs across most pages."""
         pages = tuple(document_pages)
+        body = body_font_size or self.analyze(pages).body_font_size
         counts: Counter[str] = Counter()
-        threshold = max(MIN_HEADER_REPEAT_COUNT, ceil(len(pages) * HEADER_REPEAT_RATIO))
         for page in pages:
-            top_limit = page.height * HEADER_FOOTER_MARGIN_RATIO
-            bottom_limit = page.height * (1.0 - HEADER_FOOTER_MARGIN_RATIO)
-            seen: set[str] = set()
-            for block in page.text_blocks:
-                text = self.normalize(block.text)
-                if not text:
-                    continue
-                in_margin = block.bbox[3] <= top_limit or block.bbox[1] >= bottom_limit
-                is_oversized = (
-                    body_font_size is not None
-                    and block.max_font_size >= body_font_size * WATERMARK_FONT_SIZE_MULTIPLIER
-                )
-                if (in_margin or is_oversized) and text not in seen:
-                    counts[text] += 1
-                    seen.add(text)
-        return {text for text, count in counts.items() if count >= threshold}
+            counts.update({
+                self.furniture_key(b.text) for b in page.text_blocks
+                if b.text.strip() and self.is_furniture_candidate(page, b, body)
+            })
+        threshold = max(MIN_HEADER_REPEAT_COUNT, min(4, ceil(len(pages) * HEADER_REPEAT_RATIO)))
+        return {key for key, n in counts.items() if n >= threshold}
 
-    def column_index(self, page: PageData, x_value: float) -> int:
-        widths = [block.bbox[2] - block.bbox[0] for block in page.text_blocks if self.normalize(block.text)]
-        if any(width > page.width * 0.55 for width in widths):
-            return 0
-        left_edges = sorted({block.bbox[0] for block in page.text_blocks if self.normalize(block.text)})
-        if len(left_edges) < 2 or left_edges[-1] - left_edges[0] < max(80.0, page.width * 0.12):
-            return 0
-        split = (left_edges[0] + left_edges[-1]) / 2.0
-        return 0 if x_value < split else 1
-
-    def is_margin_artifact(self, page: PageData, block: TextBlockData, body_font_size: float) -> bool:
-        if len(block.lines) != 1 or block.max_font_size > body_font_size * 1.05:
+    def is_running_head(self, page: PageData, block: TextBlockData, body: float, repeated: set[str]) -> bool:
+        if not repeated or not self.is_furniture_candidate(page, block, body):
             return False
-        return block.bbox[3] <= page.height * MARGIN_ARTIFACT_TOP_RATIO or block.bbox[1] >= page.height * MARGIN_ARTIFACT_BOTTOM_RATIO
+        return self.furniture_key(block.text) in repeated or self.normalize(block.text) in repeated
 
-    def ordered_blocks(self, page: PageData, blocks: Iterable[TextBlockData] | None = None) -> list[TextBlockData]:
-        candidates = list(blocks if blocks is not None else page.text_blocks)
-        if not candidates:
-            return []
-        try:
-            block_dicts = [{"bbox": b.bbox, "text": b.text, "_idx": i} for i, b in enumerate(candidates)]
-            sorted_dicts = sort_reading_order(block_dicts, page.width)
-            return [candidates[d["_idx"]] for d in sorted_dicts]
-        except Exception:
-            return sorted(
-                candidates,
-                key=lambda block: (
-                    self.column_index(page, block.bbox[0]),
-                    block.bbox[1],
-                    block.bbox[0],
-                ),
-            )
+    def is_page_number(self, page: PageData, block: TextBlockData, body: float) -> bool:
+        """A bare arabic or valid roman numeral inside the top or bottom margin band."""
+        text = self.normalize(block.text)
+        if len(block.lines) > 1 or len(text) > 20 or not PAGE_NUMBER_PATTERN.match(text):
+            return False
+        if not in_band(block.bbox, page.height, PAGE_NUMBER_MARGIN_RATIO):
+            return False
+        # An enlarged numeral is a chapter number, even near the top edge.
+        return block.max_font_size <= body * 1.15
 
-    def xy_cut_order(
-        self,
-        boxes: Sequence[tuple[float, float, float, float]],
-        page_width: float,
-        page_height: float = 0.0,
-    ) -> list[int]:
-        min_gap_x = max(XY_CUT_MIN_GUTTER, page_width * 0.01)
-        return self._xy_cut(list(range(len(boxes))), boxes, min_gap_x)
+    def batch_order(self, pages: Sequence[tuple[Sequence[BBox], float]], rtl: bool = False) -> list[list[int]]:
+        """Reading order for the whole document in a single call into the core."""
+        payload = [[{"bbox": tuple(float(v) for v in box), "i": i} for i, box in enumerate(boxes)] for boxes, _ in pages]
+        ordered = rust_bridge.batch_sort_reading_order(payload, rtl=rtl, page_widths=[float(w) for _, w in pages])
+        return [[item["i"] for item in page] for page in ordered]
 
-    def _xy_cut(
-        self,
-        indices: list[int],
-        boxes: Sequence[tuple[float, float, float, float]],
-        min_gap_x: float,
-    ) -> list[int]:
-        if len(indices) <= 1:
-            return indices
-        column_groups = self._split_by_valleys(indices, boxes, axis=0, min_gap=min_gap_x)
-        if len(column_groups) > 1:
-            return [index for group in column_groups for index in self._xy_cut(group, boxes, min_gap_x)]
-        band_groups = self._split_by_valleys(indices, boxes, axis=1, min_gap=XY_CUT_MIN_BAND_GAP)
-        if len(band_groups) > 1:
-            return [index for group in band_groups for index in self._xy_cut(group, boxes, min_gap_x)]
-        return sorted(indices, key=lambda index: (boxes[index][1], boxes[index][0]))
+    def order(self, boxes: Sequence[BBox], page_width: float, rtl: bool = False) -> list[int]:
+        return self.batch_order([(boxes, page_width)], rtl)[0]
 
-    @staticmethod
-    def _split_by_valleys(
-        indices: list[int],
-        boxes: Sequence[tuple[float, float, float, float]],
-        axis: int,
-        min_gap: float,
-    ) -> list[list[int]]:
-        lo, hi = axis, axis + 2
-        ordered = sorted(indices, key=lambda index: (boxes[index][lo], boxes[index][hi]))
-        groups: list[list[int]] = [[ordered[0]]]
-        reach = boxes[ordered[0]][hi]
-        for index in ordered[1:]:
-            if boxes[index][lo] - reach > min_gap:
-                groups.append([index])
-            else:
-                groups[-1].append(index)
-            reach = max(reach, boxes[index][hi])
-        return groups
+    def column_edges(self, boxes: Sequence[BBox], page_width: float) -> list[float]:
+        """Left edges of detected columns, left to right."""
+        columns = rust_bridge.detect_columns([{"bbox": tuple(map(float, b))} for b in boxes], float(page_width))
+        return sorted(min(b["bbox"][0] for b in col) for col in columns if col)
 
-    def is_full_width_image(self, page: PageData, bbox: tuple[float, float, float, float]) -> bool:
+    def ordered_blocks(self, page: PageData, rtl: bool = False) -> list[TextBlockData]:
+        return [page.text_blocks[i] for i in self.order([b.bbox for b in page.text_blocks], page.width, rtl)]
+
+    def is_full_width_image(self, page: PageData, bbox: BBox) -> bool:
         return (bbox[2] - bbox[0]) > page.width * 0.6
 
     @staticmethod

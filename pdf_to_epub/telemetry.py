@@ -1,4 +1,4 @@
-"""Conversion telemetry: word accounting, drop tracking, and report.json generation."""
+"""Conversion telemetry: word accounting, drop tracking, redaction and reports."""
 
 from __future__ import annotations
 
@@ -6,31 +6,30 @@ import getpass
 import json
 import os
 import re
-import tracemalloc
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
 from pdf_to_epub.inline import strip_markup
+from pdf_to_epub.model import unit_texts
 
-REPORT_SCHEMA_VERSION = 1
+REPORT_SCHEMA_VERSION = 2
 RECALL_THRESHOLD = 0.98
 
-_WORD_RE = re.compile(r"\w+", re.UNICODE)
-_LINE_HYPHEN_RE = re.compile(r"[-\u00ad]\s*\n\s*")
-_INNER_HYPHEN_RE = re.compile(r"(?<=\w)[-\u00ad](?=\w)")
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_WORD_RE = re.compile(rf"[{_CJK}]|[^\W{_CJK}]+")
+_HYPHEN_RE = re.compile(r"(?<=[^\W\d_])[-\u00ad\u2010\u2011](?:[ \t]*\r?\n\s*|(?=[^\W\d_]))")
 
-# Intentional removals; their words are excluded from the recall denominator.
-BOILERPLATE_REASONS = frozenset(
-    {"running_header_footer", "page_number", "table_of_contents", "cover_page", "margin_artifact", "noise_text", "ocr_replaced_scan"}
-)
+# Permitted removals. Their words stay in the recall denominator and are
+# credited only because the cleaner recorded them explicitly.
+FURNITURE_REASONS = frozenset({"running_header_footer", "page_number", "cover_page", "ocr_noise"})
 
 
 def normalize_for_words(text: str) -> str:
-    text = strip_markup(text)
-    text = _LINE_HYPHEN_RE.sub("", text)
-    return _INNER_HYPHEN_RE.sub("", text).lower()
+    text = unicodedata.normalize("NFKC", strip_markup(text))
+    return _HYPHEN_RE.sub("", text).casefold()
 
 
 def tokenize_words(text: str) -> list[str]:
@@ -41,33 +40,46 @@ def count_words(text: str) -> int:
     return len(tokenize_words(text))
 
 
-def sanitize_telemetry_payload(data: Any) -> Any:
-    """Sanitize execution telemetry by stripping user directory paths, system usernames, and titles."""
+_HOME_PATTERNS = (
+    re.compile(r"(?<![\w])[a-zA-Z]:[\\/]+(?:Users|Documents and Settings|home)[\\/]+[^\\/\s\"'<>]+", re.IGNORECASE),
+    re.compile(r"(?<![\w.])/(?:var/)?(?:home|Users)/[^/\s\"'<>:]+"),
+    re.compile(r"(?<![\w.])/root(?=/|$|[\s\"'<>:])"),
+)
+
+
+def _redactor():
     try:
         username = os.environ.get("USERNAME") or os.environ.get("USER") or getpass.getuser()
     except Exception:
         username = ""
+    home = os.path.expanduser("~").rstrip("/\\")
+    home_re = re.compile(r"(?<![\w.])" + re.escape(home) + r"(?![\w-]|\.\w)") if len(home) > 1 else None
+    user_re = re.compile(r"(?<![\w<])" + re.escape(username) + r"(?![\w>])", re.IGNORECASE) if username else None
 
-    def _clean_str(text: str) -> str:
-        if not text:
-            return text
-        if username and len(username) >= 3:
-            text = re.sub(re.escape(username), "<user>", text, flags=re.IGNORECASE)
-        # Windows user path pattern: C:\Users\<name>\...
-        text = re.sub(r"[a-zA-Z]:[\\/](?:Users|Documents and Settings|home)[\\/][^\\/]+[\\/]", "<sanitized_path>/", text)
-        # Unix user path pattern: /home/<name>/... or /Users/<name>/...
-        text = re.sub(r"/(?:Users|home)/[^/]+/", "<sanitized_path>/", text)
-        return text
+    def clean(text: str) -> str:
+        if home_re:
+            text = home_re.sub("<home>", text)
+        for pattern in _HOME_PATTERNS:
+            text = pattern.sub("<home>", text)
+        return user_re.sub("<user>", text) if user_re else text
 
-    if isinstance(data, str):
-        return _clean_str(data)
-    elif isinstance(data, dict):
-        return {k: sanitize_telemetry_payload(v) for k, v in data.items()}
-    elif isinstance(data, list):
-        return [sanitize_telemetry_payload(v) for v in data]
-    elif isinstance(data, tuple):
-        return tuple(sanitize_telemetry_payload(v) for v in data)
-    return data
+    return clean
+
+
+def sanitize_telemetry_payload(data: Any) -> Any:
+    """Redact home directories and the local username on path and word boundaries."""
+    clean = _redactor()
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return clean(value)
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [walk(v) for v in value]
+        return value
+
+    return walk(data)
 
 
 @dataclass
@@ -101,61 +113,43 @@ class ConversionStats:
     scanned: bool = False
     source_format: str = "pdf"
     stage_durations: dict[str, float] = field(default_factory=dict)
-    memory_peak_mb: float = 0.0
     page_count: int = 0
-    layout_branch_type: str = "single_column"
-    error_codes: list[str] = field(default_factory=list)
+    layout_engine: str = ""
+    structure_source: str = ""
+    epubcheck: dict[str, Any] = field(default_factory=lambda: {"status": "not_run"})
 
-    def drop(
-        self,
-        page: int,
-        bbox: tuple[float, float, float, float] | Sequence[float] | None,
-        reason: str,
-        text: str = "",
-        whole_page: bool = False,
-    ) -> None:
-        typed_bbox: tuple[float, float, float, float] | None = None
-        if bbox is not None:
-            typed_bbox = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
-        self.drops.append(
-            DroppedRegion(page=page, bbox=typed_bbox, reason=reason, tokens=tokenize_words(text), whole_page=whole_page)
-        )
+    def drop(self, page: int, bbox: Sequence[float] | None, reason: str, text: str = "", whole_page: bool = False) -> None:
+        typed = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])) if bbox is not None else None
+        self.drops.append(DroppedRegion(page, typed, reason, tokenize_words(text), whole_page))
 
-    def boilerplate_tokens(self) -> list[str]:
-        return [token for item in self.drops if item.reason in BOILERPLATE_REASONS for token in item.tokens]
+    def warn(self, message: str) -> None:
+        if message not in self.warnings:
+            self.warnings.append(message)
+
+    def furniture_tokens(self) -> list[str]:
+        return [token for item in self.drops if item.reason in FURNITURE_REASONS for token in item.tokens]
 
 
 def output_tokens(document) -> list[str]:
-    """Visible word tokens of the cleaned document model (text, tables, notes, title page, figure alt text)."""
+    """Visible word tokens of the cleaned document model."""
     tokens: list[str] = []
-    title_page = getattr(document, "title_page", None)
-    if title_page is not None:
-        tokens.extend(tokenize_words(" ".join(title_page.all_lines())))
+    if document.title_page is not None:
+        tokens.extend(tokenize_words("\n".join(document.title_page.all_lines())))
     for chapter in document.chapters:
         for item in chapter.items:
-            kind = getattr(item, "kind", "")
-            if kind in {"paragraph", "heading", "code", "note"}:
-                tokens.extend(tokenize_words(item.text))
-            elif kind == "table":
-                for row in item.rows:
-                    for cell in row:
-                        tokens.extend(tokenize_words(cell))
-            elif kind == "image":
-                if getattr(item, "is_vector", False):
-                    tokens.extend(tokenize_words(item.alt or ""))
-                tokens.extend(tokenize_words(item.caption or ""))
+            for text in unit_texts(item):
+                tokens.extend(tokenize_words(text))
     return tokens
 
 
-def multiset_recall(input_tokens: list[str], produced_tokens: list[str], expected_drops: list[str]) -> float:
+def multiset_recall(input_tokens: list[str], produced_tokens: list[str], credited: Sequence[str] = ()) -> float:
+    """Share of input words found in the output (or credited as recorded furniture)."""
     expected = Counter(input_tokens)
-    expected.subtract(Counter(expected_drops))
-    expected = +expected
     total = sum(expected.values())
     if total == 0:
         return 1.0
-    produced = Counter(produced_tokens)
-    return sum(min(count, produced[token]) for token, count in expected.items()) / total
+    found = Counter(produced_tokens) + Counter(credited)
+    return sum((expected & found).values()) / total
 
 
 def build_report(
@@ -167,75 +161,58 @@ def build_report(
     input_path: Path,
     output_path: Path,
     counts: dict[str, int],
+    produced: list[str] | None = None,
 ) -> dict[str, Any]:
-    produced = output_tokens(document)
-    drops = stats.boilerplate_tokens()
-    if stats.input_tokens is None:
-        input_words = expected_words = recall = recall_raw = None
-    else:
-        input_words = len(stats.input_tokens)
-        expected_words = max(0, input_words - len(drops))
-        recall = round(multiset_recall(stats.input_tokens, produced, drops), 4)
-        recall_raw = round(min(1.0, len(produced) / input_words), 4) if input_words else 1.0
-    gate_applies = recall is not None and not stats.scanned
+    produced = output_tokens(document) if produced is None else produced
+    credited = stats.furniture_tokens()
+    source = stats.input_tokens
+    recall = raw = None
+    if source is not None:
+        recall = multiset_recall(source, produced, credited)
+        raw = round(multiset_recall(source, produced), 4)
+    passed = None if recall is None else recall >= RECALL_THRESHOLD
     cover = dict(stats.cover) if stats.cover else {"classification": "NONE", "confidence": 0.0, "page_number": None}
-
-    # Infer memory peak
-    memory_peak = stats.memory_peak_mb
-    if memory_peak <= 0.0 and tracemalloc.is_tracing():
-        _, peak = tracemalloc.get_traced_memory()
-        memory_peak = round(peak / (1024 * 1024), 2)
-
-    # Infer page count
-    page_count = stats.page_count
-    if page_count <= 0 and stats.drops:
-        page_count = max(item.page for item in stats.drops)
-
-    # Infer error codes
-    error_codes = list(stats.error_codes)
-    for w in stats.warnings:
-        code = re.sub(r"[^a-zA-Z0-9_]+", "_", w.split(":")[0]).strip("_").lower()
-        if code and code not in error_codes:
-            error_codes.append(code)
-
-    stage_durations = dict(stats.stage_durations)
-    if not stage_durations:
-        stage_durations = {"total": round(runtime_seconds, 3)}
-
-    report = {
+    report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
+        "status": "failed" if passed is False else "ok",
         "input": {"path": input_path.name, "format": stats.source_format},
-        "output": {"path": output_path.name},
+        "output": {"path": output_path.name, "written": passed is not False},
         "words": {
-            "input": input_words,
+            "input": None if source is None else len(source),
             "output": len(produced),
-            "expected_after_boilerplate_drops": expected_words,
-            "recall": recall,
-            "recall_raw": recall_raw,
+            "denominator": None if source is None else len(source),
+            "credited_furniture": len(credited),
+            "recall": None if recall is None else round(recall, 4),
+            "recall_raw": raw,
             "recall_threshold": RECALL_THRESHOLD,
-            "recall_gate_applies": gate_applies,
-            "recall_passed": (recall >= RECALL_THRESHOLD) if (recall is not None and gate_applies) else None,
+            "recall_gate_applies": recall is not None,
+            "recall_passed": passed,
         },
         "dropped_pages": [item.to_dict() for item in stats.drops if item.whole_page],
         "dropped_regions": [item.to_dict() for item in stats.drops if not item.whole_page],
         "cover": cover,
         "counts": counts,
-        "chapters": {"file_count": chapter_files},
+        "chapters": {"file_count": chapter_files, "structure_source": stats.structure_source},
+        "epubcheck": dict(stats.epubcheck),
         "diagnostics": {
             "runtime_seconds": round(runtime_seconds, 3),
-            "stage_durations": stage_durations,
-            "memory_peak_mb": memory_peak,
-            "page_count": page_count,
-            "layout_branch_type": stats.layout_branch_type,
-            "error_codes": error_codes,
+            "stage_durations": dict(stats.stage_durations),
+            "page_count": stats.page_count,
+            "layout_engine": stats.layout_engine,
             "scanned_input": stats.scanned,
             "ocr_engine": stats.ocr_engine,
             "ocr_pages": stats.ocr_pages,
             "ocr_skipped": stats.ocr_skipped,
-            "warnings": stats.warnings,
+            "warnings": list(stats.warnings),
         },
     }
-    return sanitize_telemetry_payload(report)
+    # Only free-text fields can carry user data; fixed vocabulary stays intact.
+    clean = _redactor()
+    report["input"]["path"] = clean(input_path.name)
+    report["output"]["path"] = clean(output_path.name)
+    report["diagnostics"]["warnings"] = [clean(w) for w in stats.warnings]
+    report["epubcheck"] = sanitize_telemetry_payload(report["epubcheck"])
+    return report
 
 
 def recall_gate_failed(report: dict[str, Any]) -> bool:
@@ -243,10 +220,28 @@ def recall_gate_failed(report: dict[str, Any]) -> bool:
 
 
 def write_report(path: Path, report: dict[str, Any]) -> Path:
-    sanitized = sanitize_telemetry_payload(report)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(sanitized, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
     return path
+
+
+def summarize_report(report: dict[str, Any]) -> str:
+    words, diag = report["words"], report["diagnostics"]
+    reasons = Counter(d["reason"] for d in report["dropped_pages"] + report["dropped_regions"])
+    recall = "n/a" if words["recall"] is None else f"{words['recall']:.2%}"
+    lines = [
+        f"Conversion of {report['input']['path']} -> {report['output']['path']}: {report['status'].upper()}",
+        f"Word recall: {recall} (required {words['recall_threshold']:.0%}; {words['input']} source words, "
+        f"{words['credited_furniture']} recorded as page furniture)",
+        f"Chapters: {report['chapters']['file_count']}",
+        f"Cover: {report['cover'].get('source', 'unknown')}",
+        f"OCR pages: {len(diag['ocr_pages'])}" + (f" ({diag['ocr_engine']})" if diag["ocr_engine"] else "")
+        + f"; skipped: {len(diag['ocr_skipped'])}",
+        "Dropped regions: " + (", ".join(f"{k}={v}" for k, v in sorted(reasons.items())) or "none"),
+        f"EPUBCheck: {report['epubcheck'].get('status', 'not_run')}",
+    ]
+    lines += [f"Warning: {w}" for w in diag["warnings"]]
+    return "\n".join(lines) + "\n"
 
 
 REQUIRED_REPORT_KEYS = ("schema_version", "input", "output", "words", "dropped_pages", "dropped_regions", "cover", "counts", "chapters", "diagnostics")
@@ -262,15 +257,9 @@ def validate_report(report: dict[str, Any]) -> list[str]:
             problems.append(f"words.{key} missing")
     if report["cover"].get("classification") not in {"COVER_IMAGE", "TITLE_PAGE", "NONE"}:
         problems.append("cover.classification invalid")
-    if not isinstance(report["cover"].get("confidence"), (int, float)):
-        problems.append("cover.confidence must be numeric")
     for key in ("tables", "images", "notes"):
         if not isinstance(report["counts"].get(key), int):
             problems.append(f"counts.{key} must be int")
-    if not isinstance(report["chapters"].get("file_count"), int):
-        problems.append("chapters.file_count must be int")
-    if "runtime_seconds" not in report["diagnostics"]:
-        problems.append("diagnostics.runtime_seconds missing")
     for entry in report["dropped_pages"] + report["dropped_regions"]:
         if not {"page_index", "bbox", "reason"} <= set(entry):
             problems.append("dropped entry missing page_index/bbox/reason")

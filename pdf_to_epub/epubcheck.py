@@ -1,63 +1,93 @@
-"""Download the EPUBCheck release archive selected from GitHub release metadata."""
+"""Pinned EPUBCheck download and local execution."""
 
 from __future__ import annotations
 
-import fnmatch
-import json
+import hashlib
+import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import uuid
-import zipfile
 from pathlib import Path
 from typing import Any
 
 from pdf_to_epub.archive_security import safe_extract_archive
+from pdf_to_epub.errors import EpubCheckError, EpubCheckUnavailable
 
-RELEASE_API = "https://api.github.com/repos/w3c/epubcheck/releases/latest"
-ASSET_PATTERN = "epubcheck-*.zip"
-
-
-def select_epubcheck_asset(assets: list[dict[str, Any]]) -> dict[str, Any]:
-    matches = [
-        asset for asset in assets
-        if isinstance(asset.get("name"), str)
-        and fnmatch.fnmatchcase(asset["name"].lower(), ASSET_PATTERN)
-        and asset.get("browser_download_url")
-    ]
-    if not matches:
-        raise ValueError(f"No release asset matches {ASSET_PATTERN}")
-    return sorted(matches, key=lambda asset: asset["name"].lower())[-1]
+EPUBCHECK_VERSION = "5.4.0"
+EPUBCHECK_URL = f"https://github.com/w3c/epubcheck/releases/download/v{EPUBCHECK_VERSION}/epubcheck-{EPUBCHECK_VERSION}.zip"
+EPUBCHECK_SHA256 = "33350c61038e71dfb3d45a76aed04bf5481e6d5500cb780f6e98db8bbd15a28c"
 
 
-def ensure_epubcheck(destination: str | Path) -> Path:
-    root = Path(destination).resolve()
+def default_dir() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pdf-to-epub" / "epubcheck"
+
+
+def _jar_in(root: Path) -> Path:
+    return root / f"epubcheck-{EPUBCHECK_VERSION}" / "epubcheck.jar"
+
+
+def ensure_epubcheck(destination: str | Path | None = None) -> Path:
+    """Fetch the pinned release once and verify its SHA-256 before extracting."""
+    root = Path(destination or default_dir()).resolve()
+    jar = _jar_in(root)
+    if jar.is_file():
+        return jar
     root.mkdir(parents=True, exist_ok=True)
-    existing = next(root.rglob("epubcheck.jar"), None)
-    if existing is not None:
-        return existing
-    request = urllib.request.Request(RELEASE_API, headers={"Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        release = json.loads(response.read().decode("utf-8"))
-    asset = select_epubcheck_asset(release.get("assets", []))
-    archive_path = root / asset["name"]
-    urllib.request.urlretrieve(asset["browser_download_url"], archive_path)
-    with zipfile.ZipFile(archive_path) as archive:
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        archive = Path(tmp) / "epubcheck.zip"
+        try:
+            with urllib.request.urlopen(EPUBCHECK_URL, timeout=60) as response, archive.open("wb") as out:
+                shutil.copyfileobj(response, out)
+        except OSError as error:
+            raise EpubCheckUnavailable(f"Could not download EPUBCheck {EPUBCHECK_VERSION}: {error}") from None
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != EPUBCHECK_SHA256:
+            raise EpubCheckError(f"EPUBCheck download checksum mismatch (got {digest}); refusing to use it.")
         safe_extract_archive(archive, root)
-    archive_path.unlink()
-    jar = next(root.rglob("epubcheck.jar"), None)
-    if jar is None:
-        raise FileNotFoundError("The selected EPUBCheck release contained no epubcheck.jar")
+    if not jar.is_file():
+        raise EpubCheckUnavailable("The EPUBCheck release contained no epubcheck.jar")
     return jar
 
 
+def find_epubcheck() -> Path | None:
+    configured = os.environ.get("EPUBCHECK_JAR")
+    if configured:
+        return Path(configured) if Path(configured).is_file() else None
+    for root in (Path("epubcheck"), default_dir()):
+        if _jar_in(root).is_file():
+            return _jar_in(root)
+    return None
+
+
 def run_epubcheck(jar_path: str | Path, epub_path: str | Path, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    """Execute epubcheck via subprocess with shell=False, sanitized UUID temp path, and strict timeout."""
-    jar = Path(jar_path).resolve()
-    target_epub = Path(epub_path).resolve()
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        safe_copy = Path(tmp_dir) / f"{uuid.uuid4().hex}.epub"
-        shutil.copy2(target_epub, safe_copy)
-        cmd = ["java", "-jar", str(jar), str(safe_copy)]
-        return subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout)
+    java = shutil.which("java") or "java"
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / f"{uuid.uuid4().hex}.epub"
+        shutil.copyfile(epub_path, copy)
+        return subprocess.run([java, "-jar", str(Path(jar_path).resolve()), str(copy)],
+                              shell=False, capture_output=True, text=True, errors="replace", timeout=timeout)
+
+
+def require_epubcheck() -> Path:
+    if not shutil.which("java"):
+        raise EpubCheckUnavailable("EPUBCheck needs Java, but 'java' was not found on PATH. Install a Java runtime.")
+    return find_epubcheck() or ensure_epubcheck()
+
+
+def check_epub(epub_path: str | Path, jar: str | Path | None = None) -> dict[str, Any]:
+    jar = Path(jar) if jar else require_epubcheck()
+    try:
+        result = run_epubcheck(jar, epub_path)
+    except subprocess.TimeoutExpired:
+        raise EpubCheckError("EPUBCheck timed out.") from None
+    output = (result.stdout or "") + "\n" + (result.stderr or "")
+    messages = [line.strip() for line in output.splitlines() if re.match(r"\s*(FATAL|ERROR|WARNING)", line)]
+    return {"status": "passed" if result.returncode == 0 else "failed", "version": EPUBCHECK_VERSION, "messages": messages[:50]}
+
+
+if __name__ == "__main__":
+    print(ensure_epubcheck(sys.argv[1] if len(sys.argv) > 1 else None))

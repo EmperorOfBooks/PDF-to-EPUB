@@ -1,7 +1,8 @@
-"""Optional OCR adapters for pages that lack a usable text layer."""
+"""Local OCR adapters (RapidOCR or Tesseract). Page images never leave the machine."""
 
 from __future__ import annotations
 
+import importlib
 import shutil
 import subprocess
 import tempfile
@@ -12,42 +13,60 @@ from typing import Any
 
 from PIL import Image
 
+UNAVAILABLE_MESSAGE = (
+    "No local OCR engine found (install Tesseract or rapidocr-onnxruntime); "
+    "continuing with the digital text layer only."
+)
+_TESSERACT_LANGS = {"en": "eng", "de": "deu", "fr": "fra", "es": "spa", "it": "ita", "pt": "por", "nl": "nld",
+                    "ru": "rus", "ar": "ara", "he": "heb", "zh": "chi_sim", "ja": "jpn"}
+
 
 class OcrEngineUnavailable(RuntimeError):
     pass
 
 
-def run_tesseract_subprocess(image: Image.Image, timeout: int = 60) -> str:
-    """Execute tesseract binary safely with shell=False, UUID4 filename in temp dir, and strict timeout."""
-    tesseract_bin = shutil.which("tesseract") or shutil.which("tesseract.exe")
-    if not tesseract_bin:
-        raise OcrEngineUnavailable("Tesseract executable not found on PATH.")
+def _tesseract() -> str | None:
+    return shutil.which("tesseract") or shutil.which("tesseract.exe")
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        safe_img_name = f"{uuid.uuid4().hex}.png"
-        safe_img_path = Path(tmp_dir) / safe_img_name
-        image.save(safe_img_path, format="PNG")
-        output_base = Path(tmp_dir) / f"{uuid.uuid4().hex}_out"
-        cmd = [tesseract_bin, str(safe_img_path), str(output_base)]
-        result = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout)
-        txt_file = output_base.with_suffix(".txt")
-        if txt_file.exists():
-            return txt_file.read_text(encoding="utf-8", errors="replace").strip()
-        return result.stdout.strip()
+
+def run_tesseract_subprocess(image: Image.Image, timeout: int = 60, lang: str | None = None) -> str:
+    binary = _tesseract()
+    if not binary:
+        raise OcrEngineUnavailable("Tesseract executable not found on PATH.")
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / f"{uuid.uuid4().hex}.png"
+        image.save(source, format="PNG")
+        base = Path(tmp) / uuid.uuid4().hex
+        cmd = [binary, str(source), str(base)] + (["-l", lang] if lang else [])
+        result = subprocess.run(cmd, shell=False, capture_output=True, text=True, errors="replace", timeout=timeout)
+        output = base.with_suffix(".txt")
+        if result.returncode != 0:
+            raise RuntimeError(f"Tesseract exited with status {result.returncode}")
+        return output.read_text(encoding="utf-8", errors="replace").strip() if output.exists() else result.stdout.strip()
 
 
 class OcrEngine:
-    def __init__(self) -> None:
+    def __init__(self, language: str | None = None) -> None:
         self._engine: tuple[str, Any] | None = None
+        self._lang: str | None = None
+        # rapidocr_onnxruntime ships its models inside the wheel, so it needs no download.
         if find_spec("rapidocr_onnxruntime") is not None:
-            import importlib
-            rapidocr_cls = getattr(importlib.import_module("rapidocr_onnxruntime"), "RapidOCR")
-            self._engine = ("rapidocr", rapidocr_cls())
-        elif find_spec("pytesseract") is not None:
-            import importlib
-            self._engine = ("tesseract", importlib.import_module("pytesseract"))
-        elif shutil.which("tesseract") or shutil.which("tesseract.exe"):
-            self._engine = ("tesseract_cli", None)
+            try:
+                self._engine = ("rapidocr", importlib.import_module("rapidocr_onnxruntime").RapidOCR())
+                return
+            except Exception:
+                self._engine = None
+        binary = _tesseract()
+        if binary:
+            self._engine = ("tesseract", None)
+            wanted = _TESSERACT_LANGS.get((language or "").split("-")[0].lower())
+            if wanted and wanted != "eng":
+                try:
+                    listed = subprocess.run([binary, "--list-langs"], shell=False, capture_output=True, text=True, timeout=15)
+                    if wanted in listed.stdout.split():
+                        self._lang = wanted
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
     @property
     def name(self) -> str | None:
@@ -55,16 +74,10 @@ class OcrEngine:
 
     def recognize(self, image: Image.Image) -> str:
         if self._engine is None:
-            raise OcrEngineUnavailable("Install rapidocr-onnxruntime or pytesseract to OCR scanned pages.")
+            raise OcrEngineUnavailable(UNAVAILABLE_MESSAGE)
         name, engine = self._engine
         if name == "tesseract":
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                safe_img = Path(tmp_dir) / f"{uuid.uuid4().hex}.png"
-                image.save(safe_img, format="PNG")
-                return str(engine.image_to_string(safe_img, timeout=60))
-        if name == "tesseract_cli":
-            return run_tesseract_subprocess(image, timeout=60)
-        import numpy as np
-
-        results, _ = engine(np.asarray(image.convert("RGB")))
-        return "\n".join(str(result[1]) for result in results or [])
+            return run_tesseract_subprocess(image, 60, self._lang)
+        numpy = importlib.import_module("numpy")
+        results, _ = engine(numpy.asarray(image.convert("RGB")))
+        return "\n".join(str(r[1]) for r in results or [])

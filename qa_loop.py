@@ -94,9 +94,8 @@ def looks_like_junk(text):
         return False
     if re.fullmatch(r"(?:\*{3,}|~{3,}|-{3,})", compact):
         return False
-    if re.search(r"[A-Za-z]", compact):
-        return False
-    return len(compact) <= 6 or bool(re.fullmatch(r"[\W\d_]+", compact))
+    # Numbers and non-Latin text are legitimate content.
+    return len(compact) > 3 and not any(ch.isalnum() for ch in compact)
 
 
 def inspect_rendered_content(extracted_dir):
