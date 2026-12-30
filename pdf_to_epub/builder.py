@@ -8,13 +8,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from archive_security import validate_archive_entry_path
-from rust_bridge import build_epub_archive
+from pdf_to_epub.archive_security import validate_archive_entry_path
+from pdf_to_epub.rust_bridge import build_epub_archive
 
-from cleaner import ChapterContent, CleanedDocument, FlowNoteUnit, FlowTableUnit, FlowTextUnit
-from config import DEFAULT_LANGUAGE, DEFAULT_TITLE
-from cover import TitlePage
-from inline import (
+from pdf_to_epub.cleaner import ChapterContent, CleanedDocument, FlowNoteUnit, FlowTableUnit, FlowTextUnit
+from pdf_to_epub.config import DEFAULT_LANGUAGE, DEFAULT_TITLE
+from pdf_to_epub.cover import TitlePage
+from pdf_to_epub.inline import (
     EM_CLOSE,
     EM_OPEN,
     NOTE_RE,
@@ -489,7 +489,8 @@ class EpubBuilder:
                     tag = "h1" if item.is_chapter_heading else "h2"
                     class_attr = ' class="chapter-title"' if tag == "h1" else ""
                     html_parts.append(f"<{tag}{class_attr}>{html.escape(heading_text)}</{tag}>")
-                elif item.kind == "verse":
+
+                elif item.kind == "verse":
                     verse_lines = "<br />".join(
                         self._render_inline(line, seen_refs, file_name) for line in item.text.split("\n")
                     )

@@ -7,7 +7,7 @@ from typing import Sequence
 
 import pypdfium2 as pdfium
 
-from rust_bridge import reconstruct_table_grid
+from pdf_to_epub.rust_bridge import reconstruct_table_grid
 
 BBox = tuple[float, float, float, float]
 

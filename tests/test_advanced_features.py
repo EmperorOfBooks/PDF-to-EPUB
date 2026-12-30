@@ -14,12 +14,12 @@ import zipfile
 from PIL import Image
 import pytest
 
-from builder import EpubBuilder
-from cleaner import ChapterContent, CleanedDocument, FlowNoteUnit, FlowTableUnit, FlowTextUnit, PdfCleaner
-from cover import COVER_IMAGE, TITLE_PAGE, CoverInfo, PageVisualStats, TitlePage, classify_page_metrics, detect_cover, render_cover_jpeg
-from epubcheck_harvester import select_epubcheck_asset
-from extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, SpanData, TextBlockData
-from inline import (
+from pdf_to_epub.builder import EpubBuilder
+from pdf_to_epub.cleaner import ChapterContent, CleanedDocument, FlowNoteUnit, FlowTableUnit, FlowTextUnit, PdfCleaner
+from pdf_to_epub.cover import COVER_IMAGE, TITLE_PAGE, CoverInfo, PageVisualStats, TitlePage, classify_page_metrics, detect_cover, render_cover_jpeg
+from pdf_to_epub.epubcheck import select_epubcheck_asset
+from pdf_to_epub.extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, SpanData, TextBlockData
+from pdf_to_epub.inline import (
     EM_CLOSE,
     EM_OPEN,
     NOTE_CLOSE,
@@ -32,9 +32,9 @@ from inline import (
     SUP_CLOSE,
     SUP_OPEN,
 )
-from pipeline import ConversionPipeline, needs_ocr, route_pages
-from telemetry import ConversionStats, build_report, validate_report
-from tables import detect_whitespace_tables
+from pdf_to_epub.pipeline import ConversionPipeline, needs_ocr, route_pages
+from pdf_to_epub.telemetry import ConversionStats, build_report, validate_report
+from pdf_to_epub.tables import detect_whitespace_tables
 
 
 def _block(text: str, bbox, size: float = 12.0, *, markup: str | None = None, supers: tuple[str, ...] = ()):
@@ -301,7 +301,7 @@ def test_report_schema_and_deterministic_epub_bytes():
 
 
 def test_conversion_pipeline_writes_report_next_to_epub(monkeypatch):
-    import pipeline
+    from pdf_to_epub import pipeline as pipeline
 
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -329,7 +329,7 @@ def test_conversion_pipeline_writes_report_next_to_epub(monkeypatch):
 
 
 def test_cli_returns_failure_when_recall_is_below_gate(monkeypatch, tmp_path, capsys):
-    import main
+    from pdf_to_epub import cli as main
 
     input_path = tmp_path / "input.pdf"
     input_path.write_bytes(b"test")

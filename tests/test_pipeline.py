@@ -3,10 +3,10 @@ import os
 import tempfile
 import zipfile
 
-from cleaner import ChapterContent, FlowImageUnit, FlowTextUnit, PdfCleaner
-from epub_builder import EPUB_CSS, EpubBuilder
-from extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, TextBlockData
-from layout import LayoutAnalyzer
+from pdf_to_epub.cleaner import ChapterContent, FlowImageUnit, FlowTextUnit, PdfCleaner
+from pdf_to_epub.builder import EPUB_CSS, EpubBuilder
+from pdf_to_epub.extractor import ExtractedDocument, ImageData, LineData, PageData, PdfExtractor, TextBlockData
+from pdf_to_epub.layout import LayoutAnalyzer
 
 
 class PdfPipelineTests(unittest.TestCase):
@@ -295,7 +295,7 @@ class PdfPipelineTests(unittest.TestCase):
             title='Chapter 1',
             items=(FlowTextUnit(kind='heading', text='Chapter 1', y=10.0, page_number=1, font_size=18.0, bold_ratio=0.8),),
         )
-        from cleaner import CleanedDocument
+        from pdf_to_epub.cleaner import CleanedDocument
 
         document = CleanedDocument(chapters=(chapter,))
 
@@ -321,8 +321,8 @@ class PdfPipelineTests(unittest.TestCase):
         self.assertTrue(cleaner_ocr._is_noise_text('zzzzzz'))
 
     def test_zip_slip_payload_raises_security_exception(self):
-        from archive_security import ArchiveSecurityError, safe_extract_archive
-        import rust_bridge
+        from pdf_to_epub.archive_security import ArchiveSecurityError, safe_extract_archive
+        from pdf_to_epub import rust_bridge as rust_bridge
 
         with tempfile.TemporaryDirectory() as temp_dir:
             evil_zip = os.path.join(temp_dir, 'slip.zip')
@@ -342,7 +342,7 @@ class PdfPipelineTests(unittest.TestCase):
                 )
 
     def test_decompression_bomb_payload_aborts(self):
-        from archive_security import ArchiveSecurityError, safe_extract_archive
+        from pdf_to_epub.archive_security import ArchiveSecurityError, safe_extract_archive
 
         with tempfile.TemporaryDirectory() as temp_dir:
             bomb_zip = os.path.join(temp_dir, 'bomb.zip')
@@ -365,7 +365,7 @@ class PdfPipelineTests(unittest.TestCase):
     def test_command_injection_filename_handled_safely(self):
         import subprocess
         from unittest.mock import patch
-        import epubcheck_harvester
+        from pdf_to_epub import epubcheck as epubcheck_harvester
 
         with tempfile.TemporaryDirectory() as temp_dir:
             fake_epub = os.path.join(temp_dir, 'book;calc.exe;&echo hacked.epub')

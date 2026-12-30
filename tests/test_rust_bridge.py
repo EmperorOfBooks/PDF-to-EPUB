@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-import rust_bridge
+from pdf_to_epub import rust_bridge as rust_bridge
 
 
 def test_rust_core_available():

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
-from inline import strip_markup
+from pdf_to_epub.inline import strip_markup
 
 REPORT_SCHEMA_VERSION = 1
 RECALL_THRESHOLD = 0.98

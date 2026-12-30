@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from cleaner import PdfCleaner
-from extractor import PdfExtractor
-from metrics import detect_junk_paragraphs, detect_chapter_sequence, paragraph_stats
+from pdf_to_epub.cleaner import PdfCleaner
+from pdf_to_epub.extractor import PdfExtractor
+from pdf_to_epub.metrics import detect_junk_paragraphs, detect_chapter_sequence, paragraph_stats
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BOOK_PDF = Path(os.environ.get("BOOK_PDF", PROJECT_ROOT / "Book Done.pdf")).expanduser()

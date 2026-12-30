@@ -9,10 +9,10 @@ from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
-from inline import normalize_invisible_separators, strip_markup
+from pdf_to_epub.inline import normalize_invisible_separators, strip_markup
 
 if TYPE_CHECKING:  # pragma: no cover
-    from extractor import PageData
+    from pdf_to_epub.extractor import PageData
 
 COVER_IMAGE = "COVER_IMAGE"
 TITLE_PAGE = "TITLE_PAGE"
@@ -162,7 +162,7 @@ def decide_page(page: "PageData") -> PageCoverDecision | None:
     visual = getattr(page, "visual", None)
     if visual is None:
         return None
-    from telemetry import count_words
+    from pdf_to_epub.telemetry import count_words
 
     word_count = sum(count_words(block.text) for block in page.text_blocks)
     ys = [value for block in page.text_blocks for value in (block.bbox[1], block.bbox[3])]

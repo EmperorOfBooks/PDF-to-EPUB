@@ -6,7 +6,7 @@ from math import ceil
 from statistics import median
 from typing import Iterable, Sequence
 
-from config import (
+from pdf_to_epub.config import (
     HEADER_FOOTER_MARGIN_RATIO,
     HEADER_REPEAT_RATIO,
     MARGIN_ARTIFACT_BOTTOM_RATIO,
@@ -15,8 +15,8 @@ from config import (
     XY_CUT_MIN_BAND_GAP,
     XY_CUT_MIN_GUTTER,
 )
-from extractor import PageData, TextBlockData
-from rust_bridge import batch_sort_reading_order, detect_columns, sort_reading_order
+from pdf_to_epub.extractor import PageData, TextBlockData
+from pdf_to_epub.rust_bridge import batch_sort_reading_order, detect_columns, sort_reading_order
 
 
 WATERMARK_FONT_SIZE_MULTIPLIER = 3.0

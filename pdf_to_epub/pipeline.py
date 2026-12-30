@@ -5,13 +5,13 @@ import logging
 from pathlib import Path
 import time
 
-from builder import EpubBuilder
-from cleaner import CleanedDocument, PdfCleaner
+from pdf_to_epub.builder import EpubBuilder
+from pdf_to_epub.cleaner import CleanedDocument, PdfCleaner
 
-from extractor import ExtractedDocument, PageData, PdfExtractor, ScannedPdfError, TextBlockData, LineData
-from office_extractor import OfficeExtractor
-from ocr import OcrEngine, OcrEngineUnavailable
-from telemetry import ConversionStats, build_report, recall_gate_failed, tokenize_words, write_report
+from pdf_to_epub.extractor import ExtractedDocument, PageData, PdfExtractor, ScannedPdfError, TextBlockData, LineData
+from pdf_to_epub.office_extractor import OfficeExtractor
+from pdf_to_epub.ocr import OcrEngine, OcrEngineUnavailable
+from pdf_to_epub.telemetry import ConversionStats, build_report, recall_gate_failed, tokenize_words, write_report
 
 logger = logging.getLogger("pdf2epub")
 

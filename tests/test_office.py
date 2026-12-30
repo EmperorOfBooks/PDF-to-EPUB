@@ -6,9 +6,9 @@ import pytest
 from docx import Document
 from PIL import Image
 
-from cleaner import FlowImageUnit, FlowTableUnit, FlowTextUnit
-from office_extractor import OfficeExtractionError, OfficeExtractor
-from router import DocumentRouter
+from pdf_to_epub.cleaner import FlowImageUnit, FlowTableUnit, FlowTextUnit
+from pdf_to_epub.office_extractor import OfficeExtractionError, OfficeExtractor
+from pdf_to_epub.router import DocumentRouter
 
 
 def make_docx(path):
@@ -68,7 +68,7 @@ def test_docx_extracts_table_in_document_order(tmp_path):
 
 
 def test_doc_extraction_without_libreoffice_raises_clear_error(tmp_path, monkeypatch):
-    import office_extractor
+    from pdf_to_epub import office_extractor as office_extractor
 
     monkeypatch.setattr(office_extractor.shutil, "which", lambda name: None)
     source = tmp_path / "legacy.doc"
@@ -105,7 +105,7 @@ def test_decompression_bomb_docx_raises_security_exception(tmp_path):
 def test_command_injection_in_filename_sanitized(tmp_path, monkeypatch):
     import subprocess
     from pathlib import Path
-    import office_extractor
+    from pdf_to_epub import office_extractor as office_extractor
 
     monkeypatch.setattr(office_extractor.shutil, "which", lambda name: "soffice")
 

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from cleaner import CleanedDocument, PdfCleaner
-from extractor import PdfExtractor
-from office_extractor import OfficeExtractor
+from pdf_to_epub.cleaner import CleanedDocument, PdfCleaner
+from pdf_to_epub.extractor import PdfExtractor
+from pdf_to_epub.office_extractor import OfficeExtractor
 
 
 SUPPORTED_INPUT_EXTENSIONS = {".pdf", ".docx", ".odt", ".rtf", ".doc"}

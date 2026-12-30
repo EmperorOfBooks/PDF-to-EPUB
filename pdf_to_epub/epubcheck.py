@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from archive_security import safe_extract_archive
+from pdf_to_epub.archive_security import safe_extract_archive
 
 RELEASE_API = "https://api.github.com/repos/w3c/epubcheck/releases/latest"
 ASSET_PATTERN = "epubcheck-*.zip"

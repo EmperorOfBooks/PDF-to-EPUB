@@ -7,7 +7,7 @@ from typing import Any, Sequence
 import ftfy
 import pyphen
 
-from config import (
+from pdf_to_epub.config import (
     BOLD_RATIO_THRESHOLD,
     CHAPTER_PATTERNS,
     FONT_SIZE_HEADLINE_DELTA,
@@ -16,11 +16,11 @@ from config import (
     TERMINAL_PUNCTUATION,
     PARAGRAPH_X_TOLERANCE,
 )
-from cover import CoverInfo, TitlePage, detect_cover, parse_title_page
-from extractor import ExtractedDocument, PageData, SpanData, TextBlockData
-from inline import LEADING_MARKER_RE, link_note_refs, normalize_marker, strip_markup
-from layout import LayoutAnalyzer
-from telemetry import ConversionStats
+from pdf_to_epub.cover import CoverInfo, TitlePage, detect_cover, parse_title_page
+from pdf_to_epub.extractor import ExtractedDocument, PageData, SpanData, TextBlockData
+from pdf_to_epub.inline import LEADING_MARKER_RE, link_note_refs, normalize_marker, strip_markup
+from pdf_to_epub.layout import LayoutAnalyzer
+from pdf_to_epub.telemetry import ConversionStats
 
 VERSE_CENTER_TOLERANCE = 0.04
 VERSE_MIN_RAGGED_SPREAD = 0.04

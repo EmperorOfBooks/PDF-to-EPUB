@@ -10,8 +10,8 @@ import ftfy
 from PIL import Image
 import pypdfium2 as pdfium
 
-from cover import CANDIDATE_PAGES, PageVisualStats, compute_visual_stats
-from inline import (
+from pdf_to_epub.cover import CANDIDATE_PAGES, PageVisualStats, compute_visual_stats
+from pdf_to_epub.inline import (
     StyledRun,
     is_bold_span,
     is_italic_span,
@@ -20,7 +20,7 @@ from inline import (
     span_position,
     sup_tokens,
 )
-from tables import DetectedTable, detect_ruled_tables, detect_whitespace_tables
+from pdf_to_epub.tables import DetectedTable, detect_ruled_tables, detect_whitespace_tables
 
 
 @dataclass(frozen=True)

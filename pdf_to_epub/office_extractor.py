@@ -17,8 +17,8 @@ from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 from lxml import html as lxml_html
 
-from archive_security import ArchiveSecurityError, validate_zip_archive
-from cleaner import ChapterContent, CleanedDocument, FlowImageUnit, FlowTableUnit, FlowTextUnit
+from pdf_to_epub.archive_security import ArchiveSecurityError, validate_zip_archive
+from pdf_to_epub.cleaner import ChapterContent, CleanedDocument, FlowImageUnit, FlowTableUnit, FlowTextUnit
 
 defuse_stdlib = getattr(defusedxml, "defuse_stdlib", None)
 if defuse_stdlib is None:
