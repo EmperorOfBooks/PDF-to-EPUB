@@ -28,7 +28,7 @@ NOTE_MARKER_RE = re.compile(r"^(?:\[\d{1,3}\]|\d{1,3}|[*†‡§¶]{1,3})$")
 LEADING_MARKER_RE = re.compile(r"^(\[\d{1,3}\]|\d{1,3}(?!\d)|[*†‡§¶]{1,3})[\.\):]?\s*(?=\S)")
 ZERO_WIDTH_SPACE_RE = re.compile("\u200b+")
 ZERO_WIDTH_NONBREAK_RE = re.compile("[\u2060\ufeff\ufffe\uffff]")
-XML_INVALID_RE = re.compile("[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+XML_INVALID_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 MONO_NAME_HINTS = ("mono", "courier", "consolas", "menlo", "typewriter", "lucida console", "inconsolata", "source code")
 BOLD_NAME_HINTS = ("bold", "black", "heavy", "semibold", "demi")

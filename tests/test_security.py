@@ -6,7 +6,7 @@ import zipfile
 
 import pytest
 
-from fixtures import BODY, PdfPage, build_pdf, make_docx
+from fixtures import BODY, FIXTURE_PASSWORD, PdfPage, build_pdf, make_docx
 from pdf_to_epub import ArchiveSecurityError, ConversionPipeline, EncryptedPdfError, OfficeExtractionError
 from pdf_to_epub import archive_security as sec
 from pdf_to_epub.errors import UnsafeXmlError
@@ -115,15 +115,15 @@ def test_hostile_ooxml_is_refused(tmp_path):
 
 def test_encrypted_pdf(tmp_path, caplog):
     source = tmp_path / "locked.pdf"
-    source.write_bytes(build_pdf([PdfPage().para(72, 100, BODY)], password="s3cret-pass"))
+    source.write_bytes(build_pdf([PdfPage().para(72, 100, BODY)], encrypted=True))
     with pytest.raises(EncryptedPdfError, match="password"):
         ConversionPipeline(source).run()
     with pytest.raises(EncryptedPdfError) as caught:
         ConversionPipeline(source, password="wrong-guess").run()
     assert "wrong-guess" not in str(caught.value)
-    pipeline = ConversionPipeline(source, password="s3cret-pass")
+    pipeline = ConversionPipeline(source, password=FIXTURE_PASSWORD)
     assert pipeline.run().exists()
-    assert "s3cret-pass" not in repr(pipeline) + pipeline.report_path.read_text() + caplog.text
+    assert FIXTURE_PASSWORD not in repr(pipeline) + pipeline.report_path.read_text() + caplog.text
 
 
 def test_redaction_respects_boundaries(monkeypatch):
@@ -133,3 +133,10 @@ def test_redaction_respects_boundaries(monkeypatch):
     cleaned = sanitize_telemetry_payload({"m": ["/home/ann/annual.pdf by ann", "C:\\Users\\bob\\x", "/home/annie/y"]})["m"]
     assert cleaned[0] == "<home>/annual.pdf by <user>"
     assert "bob" not in cleaned[1] and "annie" not in cleaned[2]
+
+
+def test_xml_safe_drops_only_invalid_characters():
+    from pdf_to_epub.inline import xml_safe
+
+    valid = "a\t\n\r \ud7ff\ue000\ufffd\U0001f600\U0010ffff"
+    assert xml_safe("\x00\x0b\x1f\ud800\udfff\ufffe\uffff" + valid) == valid

@@ -51,6 +51,10 @@ def png_bytes(color: str = "red", px: tuple[int, int] = (40, 30), fmt: str = "PN
 
 
 _PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+# Precomputed PDF 1.4 standard-handler values for the fixed test password and file id below.
+FIXTURE_PASSWORD = "s3cret-pass"
+_OWNER_ENTRY = bytes.fromhex("d157f6107575b9a78a1cfb69122fd09230266228a8dd7a08022b46d1e9b4972f")
+_FILE_KEY = bytes.fromhex("0adbae8640")
 
 
 def _rc4(key: bytes, data: bytes) -> bytes:
@@ -76,7 +80,7 @@ def build_pdf(
     title: str | None = None,
     author: str | None = None,
     lang: str | None = None,
-    password: str | None = None,
+    encrypted: bool = False,
 ) -> bytes:
     objects: list[bytes] = []
 
@@ -95,13 +99,10 @@ def build_pdf(
     file_id = b"0123456789abcdef"
     key = b""
     encrypt_dict = ""
-    if password is not None:
-        padded = (password.encode() + _PAD)[:32]
-        owner = _rc4(hashlib.md5(padded).digest()[:5], padded)
-        perms = -4
-        key = hashlib.md5(padded + owner + struct.pack("<i", perms) + file_id).digest()[:5]
+    if encrypted:
+        key = _FILE_KEY
         user = _rc4(key, _PAD)
-        encrypt_dict = f"<< /Filter /Standard /V 1 /R 2 /O <{owner.hex()}> /U <{user.hex()}> /P {perms} >>"
+        encrypt_dict = f"<< /Filter /Standard /V 1 /R 2 /O <{_OWNER_ENTRY.hex()}> /U <{user.hex()}> /P -4 >>"
 
     def stream(num: int, extra: str, data: bytes) -> None:
         if key:
