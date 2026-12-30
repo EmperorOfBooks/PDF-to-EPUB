@@ -9,14 +9,15 @@ from dataclasses import replace
 import pytest
 
 from fixtures import BODY, PdfPage, build_pdf, make_docx
-from pdf_to_epub import pipeline
+from pdf_to_epub import epubcheck, pipeline
+from pdf_to_epub.errors import EpubCheckError, RecallGateError
 from pdf_to_epub.builder import EpubBuilder
 from pdf_to_epub.cleaner import ChapterContent, CleanedDocument, FlowTableUnit, FlowTextUnit, PdfCleaner
 from pdf_to_epub.extractor import ExtractedDocument, LineData, PageData, SpanData, TextBlockData
 from pdf_to_epub.inline import strip_markup
 from pdf_to_epub.office_extractor import OfficeExtractor
 from pdf_to_epub.pipeline import ConversionPipeline
-from pdf_to_epub.telemetry import ConversionStats
+from pdf_to_epub.telemetry import ConversionStats, multiset_recall
 
 
 def block(text, top, size=12.0, page=1, x=72.0, width=400.0, bold=0.0):
@@ -184,3 +185,56 @@ def test_ocr_recovered_book_is_gated(tmp_path, monkeypatch):
     _lossy_cleaner(monkeypatch)
     with pytest.raises(Exception, match="[Rr]ecall"):
         ConversionPipeline(source, tmp_path / "bad.epub", ocr_engine=FakeOcr()).run()
+
+
+def test_removed_furniture_cannot_mask_lost_body_words():
+    furniture = ["the"] * 50
+    body = ["the"] * 50
+    # Two lost body words are 4% of the body, even though they are 2% of all input.
+    assert multiset_recall(furniture + body, body[2:], furniture) == pytest.approx(0.96)
+    assert multiset_recall(furniture + body, body, furniture) == 1.0
+    assert multiset_recall(["a", "b"], ["a"], ["unrelated"]) == 0.5
+
+
+def _existing_output(tmp_path):
+    source = tmp_path / "book.pdf"
+    source.write_bytes(build_pdf([PdfPage().para(72, 100, BODY)]))
+    output = tmp_path / "book.epub"
+    output.write_bytes(b"earlier book")
+    return source, output
+
+
+def _assert_set_aside(tmp_path, output):
+    assert not output.exists()
+    assert (tmp_path / "book.epub.previous").read_bytes() == b"earlier book"
+    report = json.loads((tmp_path / "book.report.json").read_text())
+    assert report["status"] == "failed" and report["output"]["written"] is False
+    assert report["output"]["previous_moved_to"] == "book.epub.previous"
+
+
+def test_failed_recall_clears_existing_output(tmp_path, monkeypatch):
+    source, output = _existing_output(tmp_path)
+    _lossy_cleaner(monkeypatch)
+    with pytest.raises(RecallGateError, match="book.epub.previous"):
+        ConversionPipeline(source, output).run()
+    _assert_set_aside(tmp_path, output)
+    output.write_bytes(b"second book")
+    assert ConversionPipeline(source, output).execute().exit_code == 3
+    assert (tmp_path / "book.epub.previous2").read_bytes() == b"second book"
+    assert (tmp_path / "book.epub.previous").read_bytes() == b"earlier book"
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_failed_epubcheck_clears_existing_output(tmp_path, monkeypatch, timeout):
+    source, output = _existing_output(tmp_path)
+
+    def check(*_):
+        if timeout:
+            raise EpubCheckError("EPUBCheck timed out.")
+        return {"status": "failed", "messages": ["ERROR"]}
+
+    monkeypatch.setattr(epubcheck, "require_epubcheck", lambda: tmp_path / "fake.jar")
+    monkeypatch.setattr(epubcheck, "check_epub", check)
+    with pytest.raises(EpubCheckError):
+        ConversionPipeline(source, output, epubcheck=True).run()
+    _assert_set_aside(tmp_path, output)

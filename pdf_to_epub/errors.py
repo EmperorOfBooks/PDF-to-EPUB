@@ -6,6 +6,9 @@ from __future__ import annotations
 class ConversionError(RuntimeError):
     exit_code = 1
 
+    def add_detail(self, detail: str) -> None:
+        self.args = (f"{self} {detail}",)
+
 
 class UnsupportedFormatError(ConversionError, ValueError):
     pass

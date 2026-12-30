@@ -31,7 +31,7 @@ from pdf_to_epub.model import CleanedDocument, unit_texts
 from pdf_to_epub.ocr import UNAVAILABLE_MESSAGE, OcrEngine, OcrEngineUnavailable
 from pdf_to_epub.office_extractor import OfficeExtractor
 from pdf_to_epub.telemetry import (
-    RECALL_THRESHOLD, ConversionStats, build_report, multiset_recall, summarize_report, tokenize_words, write_report,
+    RECALL_THRESHOLD, ConversionStats, build_report, multiset_recall, sanitize_telemetry_payload, summarize_report, tokenize_words, write_report,
 )
 
 logger = logging.getLogger("pdf_to_epub")
@@ -310,31 +310,49 @@ class ConversionPipeline:
             source = stats.input_tokens or []
             recall = multiset_recall(source, produced, stats.furniture_tokens())
 
-            def report(failed: bool = False) -> dict[str, Any]:
+            def report(failure: ConversionError | None = None) -> dict[str, Any]:
                 data = build_report(stats=stats, document=document, chapter_files=result.chapter_files,
                                     runtime_seconds=time.perf_counter() - started, input_path=self.input_path,
                                     output_path=self.output_path, counts=result.counts, produced=produced)
-                if failed:
+                if failure is not None:
                     data["status"], data["output"]["written"] = "failed", False
+                    previous = self._set_aside_previous()
+                    if previous is not None:
+                        data["output"]["previous_moved_to"] = sanitize_telemetry_payload(previous.name)
+                        failure.add_detail(f"The earlier file at that path was moved to {previous.name}.")
                 write_report(self.report_path, data)
                 if self.summary:
                     self.report_path.with_suffix(".summary.txt").write_text(summarize_report(data), encoding="utf-8")
                 self.report = data
                 return data
 
-            if recall < RECALL_THRESHOLD:
-                report(True)
-                raise RecallGateError(recall, RECALL_THRESHOLD)
-            if jar is not None:
-                from pdf_to_epub import epubcheck
-                with self._stage("epubcheck"):
-                    stats.epubcheck = epubcheck.check_epub(staged, jar)
-                if stats.epubcheck["status"] != "passed":
-                    report(True)
-                    raise EpubCheckError("EPUBCheck reported errors:\n" + "\n".join(stats.epubcheck["messages"][:10]))
+            try:
+                if recall < RECALL_THRESHOLD:
+                    raise RecallGateError(recall, RECALL_THRESHOLD)
+                if jar is not None:
+                    from pdf_to_epub import epubcheck
+                    stats.epubcheck = {"status": "failed"}
+                    with self._stage("epubcheck"):
+                        stats.epubcheck = epubcheck.check_epub(staged, jar)
+                    if stats.epubcheck["status"] != "passed":
+                        raise EpubCheckError("EPUBCheck reported errors:\n" + "\n".join(stats.epubcheck["messages"][:10]))
+            except (RecallGateError, EpubCheckError) as error:
+                report(error)
+                raise
             os.replace(staged, self.output_path)
         report()
         return self.output_path
+
+    def _set_aside_previous(self) -> Path | None:
+        """Clear a stale EPUB from the output path without destroying it."""
+        if not self.output_path.is_file():
+            return None
+        target, n = self.output_path.with_name(self.output_path.name + ".previous"), 1
+        while target.exists():
+            n += 1
+            target = self.output_path.with_name(f"{self.output_path.name}.previous{n}")
+        os.replace(self.output_path, target)
+        return target
 
     def execute(self) -> ConversionOutcome:
         """Run without raising and map the result to a process exit code."""

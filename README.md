@@ -95,9 +95,9 @@ The package follows the EPUB 3 conventions retailers such as IngramSpark expect.
 
 ## Recall gate
 
-The converter compares the words in the source with the words in the packaged EPUB. Below 98% the conversion fails and no EPUB is written, though the report is. The gate covers office documents and text recovered by OCR. Pages left empty because no OCR engine was available add nothing to the count.
+The converter compares the words in the source with the words in the packaged EPUB. Below 98% the conversion fails and no EPUB is written, though the report is. If the recall gate or EPUBCheck rejects the result and an earlier file already exists at the output path, that file is renamed to `<output>.previous` so it cannot be mistaken for the new result. The gate covers office documents and text recovered by OCR. Pages left empty because no OCR engine was available add nothing to the count.
 
-Removed page furniture, the text of a detected cover page and noise removed by `--ocr-heuristics` stay in the denominator. They count as accounted for only when the cleaner recorded each removal, and the report lists those removals. `recall_raw` in the report shows the score without that credit. For ODT, RTF and DOC the source words are taken from the output of LibreOffice or Pandoc.
+Removed page furniture, the text of a detected cover page and noise removed by `--ocr-heuristics` are subtracted from the denominator, but only when the cleaner recorded each removal. The gate therefore measures body text alone. The report lists those removals and their word count in `excluded_furniture`. `recall_raw` shows the score with those words left in the denominator. For ODT, RTF and DOC the source words are taken from the output of LibreOffice or Pandoc.
 
 Reports contain file names only, and home directories and the local user name are redacted.
 

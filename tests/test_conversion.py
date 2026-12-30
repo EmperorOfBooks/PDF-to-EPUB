@@ -59,7 +59,9 @@ def test_graphic_cover_becomes_cover_image_only(tmp_path):
     report = json.loads((tmp_path / "stem-name.report.json").read_text())
     assert report["cover"]["source"] == "rendered"
     assert report["dropped_pages"][0]["reason"] == "cover_page"
-    assert report["words"]["recall_raw"] < report["words"]["recall"] == 1.0
+    words = report["words"]
+    assert words["recall_raw"] < words["recall"] == 1.0
+    assert words["excluded_furniture"] > 0 and words["denominator"] == words["input"] - words["excluded_furniture"]
 
 
 def test_synthesized_cover_and_override(tmp_path):

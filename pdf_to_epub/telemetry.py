@@ -22,8 +22,8 @@ _CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _WORD_RE = re.compile(rf"[{_CJK}]|[^\W{_CJK}]+")
 _HYPHEN_RE = re.compile(r"(?<=[^\W\d_])[-\u00ad\u2010\u2011](?:[ \t]*\r?\n\s*|(?=[^\W\d_]))")
 
-# Permitted removals. Their words stay in the recall denominator and are
-# credited only because the cleaner recorded them explicitly.
+# Permitted removals. Only words the cleaner recorded explicitly are taken
+# out of the recall denominator.
 FURNITURE_REASONS = frozenset({"running_header_footer", "page_number", "cover_page", "ocr_noise"})
 
 
@@ -142,14 +142,18 @@ def output_tokens(document) -> list[str]:
     return tokens
 
 
-def multiset_recall(input_tokens: list[str], produced_tokens: list[str], credited: Sequence[str] = ()) -> float:
-    """Share of input words found in the output (or credited as recorded furniture)."""
-    expected = Counter(input_tokens)
+def expected_tokens(input_tokens: Sequence[str], removed: Sequence[str] = ()) -> Counter[str]:
+    """Input words the output must contain, after subtracting recorded removals."""
+    return Counter(input_tokens) - Counter(removed)
+
+
+def multiset_recall(input_tokens: list[str], produced_tokens: list[str], removed: Sequence[str] = ()) -> float:
+    """Share of expected input words found in the output."""
+    expected = expected_tokens(input_tokens, removed)
     total = sum(expected.values())
     if total == 0:
         return 1.0
-    found = Counter(produced_tokens) + Counter(credited)
-    return sum((expected & found).values()) / total
+    return sum((expected & Counter(produced_tokens)).values()) / total
 
 
 def build_report(
@@ -164,12 +168,15 @@ def build_report(
     produced: list[str] | None = None,
 ) -> dict[str, Any]:
     produced = output_tokens(document) if produced is None else produced
-    credited = stats.furniture_tokens()
+    removed = stats.furniture_tokens()
     source = stats.input_tokens
-    recall = raw = None
+    recall = raw = denominator = None
+    excluded = 0
     if source is not None:
-        recall = multiset_recall(source, produced, credited)
+        recall = multiset_recall(source, produced, removed)
         raw = round(multiset_recall(source, produced), 4)
+        denominator = sum(expected_tokens(source, removed).values())
+        excluded = len(source) - denominator
     passed = None if recall is None else recall >= RECALL_THRESHOLD
     cover = dict(stats.cover) if stats.cover else {"classification": "NONE", "confidence": 0.0, "page_number": None}
     report: dict[str, Any] = {
@@ -180,8 +187,8 @@ def build_report(
         "words": {
             "input": None if source is None else len(source),
             "output": len(produced),
-            "denominator": None if source is None else len(source),
-            "credited_furniture": len(credited),
+            "denominator": denominator,
+            "excluded_furniture": excluded,
             "recall": None if recall is None else round(recall, 4),
             "recall_raw": raw,
             "recall_threshold": RECALL_THRESHOLD,
@@ -232,7 +239,7 @@ def summarize_report(report: dict[str, Any]) -> str:
     lines = [
         f"Conversion of {report['input']['path']} -> {report['output']['path']}: {report['status'].upper()}",
         f"Word recall: {recall} (required {words['recall_threshold']:.0%}; {words['input']} source words, "
-        f"{words['credited_furniture']} recorded as page furniture)",
+        f"{words['excluded_furniture']} excluded as page furniture)",
         f"Chapters: {report['chapters']['file_count']}",
         f"Cover: {report['cover'].get('source', 'unknown')}",
         f"OCR pages: {len(diag['ocr_pages'])}" + (f" ({diag['ocr_engine']})" if diag["ocr_engine"] else "")
