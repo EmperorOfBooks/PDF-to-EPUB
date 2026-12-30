@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -32,8 +33,19 @@ _state: dict[str, Any] = {"folder": None, "stages": {}}
 
 
 def _safe_name(name: str) -> str:
-    cleaned = Path(name).name.replace("\x00", "")
-    return cleaned or "upload"
+    cleaned = os.path.basename(str(name).replace("\x00", "").replace("\\", "/"))
+    if cleaned in {"", ".", ".."}:
+        return "upload"
+    return cleaned
+
+
+def _inside(base: Path, name: str) -> Path:
+    """Join one basename and refuse a path that resolves outside ``base``."""
+    root = os.path.realpath(base)
+    candidate = os.path.realpath(os.path.join(root, _safe_name(name)))
+    if not candidate.startswith(root + os.sep):
+        raise ValueError("Upload path left the temporary directory.")
+    return Path(candidate)
 
 
 def convert_uploads(files: list[dict[str, Any]], work: Path | None = None) -> dict[str, Any]:
@@ -49,15 +61,15 @@ def convert_uploads(files: list[dict[str, Any]], work: Path | None = None) -> di
         stems = [Path(_safe_name(item.get("name") or "book")).stem for item in files]
         for item in files:
             name = _safe_name(str(item.get("name") or "book"))
-            source = incoming / name
+            source = _inside(incoming, name)
             source.write_bytes(base64.b64decode(item.get("data") or ""))
             suffix = source.suffix.lower().lstrip(".")
             target_name = f"{source.stem}-{suffix}.epub" if stems.count(source.stem) > 1 else f"{source.stem}.epub"
-            target = outgoing / target_name
+            target = _inside(outgoing, target_name)
             cover_path = None
             cover = item.get("cover")
             if isinstance(cover, dict) and cover.get("data"):
-                cover_path = incoming / f"{source.stem}-cover-{_safe_name(str(cover.get('name') or 'cover'))}"
+                cover_path = _inside(incoming, f"{source.stem}-cover-{_safe_name(str(cover.get('name') or 'cover'))}")
                 cover_path.write_bytes(base64.b64decode(cover["data"]))
             password = item.get("password")
             if password is None:
@@ -187,10 +199,20 @@ class ProofHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._send(200, (PROOF / "index.html").read_bytes(), "text/html; charset=utf-8")
             return
-        rel = path.lstrip("/")
-        target = (PROOF / rel).resolve()
-        if target.is_file() and PROOF.resolve() in target.parents:
-            kind = {".css": "text/css", ".js": "text/javascript", ".ttf": "font/ttf", ".html": "text/html"}.get(target.suffix, "application/octet-stream")
+        allowed = {
+            "/sheet.css": PROOF / "sheet.css",
+            "/sheet.js": PROOF / "sheet.js",
+            "/fonts/Fraunces.ttf": PROOF / "fonts" / "Fraunces.ttf",
+            "/fonts/Literata.ttf": PROOF / "fonts" / "Literata.ttf",
+            "/fonts/CourierPrime-Regular.ttf": PROOF / "fonts" / "CourierPrime-Regular.ttf",
+            "/states/empty.html": PROOF / "states" / "empty.html",
+            "/states/working.html": PROOF / "states" / "working.html",
+            "/states/failed.html": PROOF / "states" / "failed.html",
+            "/states/batch.html": PROOF / "states" / "batch.html",
+        }
+        target = allowed.get(path)
+        if target is not None and target.is_file():
+            kind = {".css": "text/css", ".js": "text/javascript", ".ttf": "font/ttf", ".html": "text/html"}[target.suffix]
             self._send(200, target.read_bytes(), kind)
             return
         self._send(404, b"Not found", "text/plain")

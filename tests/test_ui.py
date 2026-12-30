@@ -70,6 +70,11 @@ def test_http_job_round_trip():
         assert host == "127.0.0.1"
         page = urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode()
         assert "Make the EPUB" in page and "AI" not in page
+        try:
+            urlopen(f"http://127.0.0.1:{port}/../../etc/passwd", timeout=5)
+            raise AssertionError("path traversal was served")
+        except Exception as error:
+            assert "404" in str(error) or "Not Found" in str(error)
         payload = json.dumps({"files": [{"name": "mill.pdf", "data": _b64(build_pdf([PdfPage().para(72, 100, BODY)]))}]}).encode()
         request = Request(f"http://127.0.0.1:{port}/job", data=payload, headers={"Content-Type": "application/json"})
         result = json.loads(urlopen(request, timeout=30).read().decode())

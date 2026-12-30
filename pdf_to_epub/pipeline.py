@@ -320,8 +320,8 @@ class ConversionPipeline:
 
         document = self.extract()
         stats = self.stats
-        for warning in stats.warnings:
-            logger.warning(self._scrub(warning))
+        if stats.warnings:
+            logger.warning("%d conversion warning(s); details are in the report.", len(stats.warnings))
         if override:
             base = document.cover or CoverInfo("NONE", 0.0, None)
             document = replace(document, cover=replace(base, jpeg=override[0], width=override[1], height=override[2], source="override"))
