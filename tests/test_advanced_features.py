@@ -389,4 +389,4 @@ def test_metadata_ncx_landmarks_and_css(tmp_path):
     assert "<dc:publisher>Acme Publishing</dc:publisher>" in opf
     assert 'spine toc="ncx"' in opf and 'properties="cover-image"' in opf
     assert 'epub:type="bodymatter" href="text/chapter_2.xhtml"' in nav
-    assert "font-family: serif;" in css and "margin: 5%" not in css and "#fff" not in css
+    assert "Liberation Serif" in css and "font-family: serif;" not in css and "#eee" not in css and "#555" not in css

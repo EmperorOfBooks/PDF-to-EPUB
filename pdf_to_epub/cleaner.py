@@ -26,8 +26,10 @@ from pdf_to_epub.extractor import ExtractedDocument, OutlineEntry, PageData, Tab
 from pdf_to_epub.inline import (
     LEADING_MARKER_RE,
     LINK_START_RE,
+    NOTE_MARKER_RE,
     NOTE_RE,
     PAGE_RE,
+    SUP_TOKEN_RE,
     link_note_refs,
     normalize_marker,
     page_break,
@@ -86,11 +88,16 @@ def _numeric(cell: str) -> bool:
     return bool(re.fullmatch(r"[\s$€£%+\-–.,:/()\d]+", cell)) and any(ch.isdigit() for ch in cell)
 
 
-def looks_like_header(rows: Sequence[Sequence[str]]) -> bool:
+def looks_like_header(rows: Sequence[Sequence[object]]) -> bool:
     """Infer a header row only when a label row sits above numeric data."""
-    if len(rows) < 2 or any(not c.strip() or _numeric(c) for c in rows[0]):
+    from pdf_to_epub.model import cell_text
+
+    plain_rows: list[list[str]] = []
+    for row in rows:
+        plain_rows.append([c if isinstance(c, str) else cell_text(c) for c in row])  # type: ignore[arg-type]
+    if len(plain_rows) < 2 or any(not c.strip() or _numeric(c) for c in plain_rows[0]):
         return False
-    body = [c for row in rows[1:] for c in row if c.strip()]
+    body = [c for row in plain_rows[1:] for c in row if c.strip()]
     return bool(body) and sum(_numeric(c) for c in body) >= len(body) * 0.4
 
 
@@ -113,6 +120,7 @@ class PdfCleaner:
         self._note_counter = 0
         self._rtl = False
         self._decorative: set[str] = set()
+        self._pending_notes: list[tuple[int, str, str]] = []
 
     def _drop(self, page: PageData, bbox: BBox | None, reason: str, text: str = "", whole_page: bool = False) -> None:
         if self.stats is not None:
@@ -122,6 +130,7 @@ class PdfCleaner:
 
     def clean(self, document: ExtractedDocument) -> CleanedDocument:
         self._note_counter = 0
+        self._pending_notes = []
         sample = " ".join(b.text for p in document.pages[:40] for b in p.text_blocks)
         if document.rtl is not None:
             self._rtl = document.rtl
@@ -151,9 +160,13 @@ class PdfCleaner:
                 flow_pages.append(page)
                 prepared.append(self._page_elements(page, body, repeated))
 
+        import time
+        order_started = time.perf_counter()
         orders = self.layout.batch_order(
             [([e.bbox for e in elements], page.width) for page, (elements, _) in zip(flow_pages, prepared)], self._rtl
         )
+        if self.stats is not None:
+            self.stats.stage_durations["order"] = round(time.perf_counter() - order_started, 3)
         page_items: list[tuple[PageData, list[FlowUnit]]] = []
         for page, (elements, notes), order in zip(flow_pages, prepared, orders):
             ordered = [elements[i] for i in order]
@@ -172,6 +185,8 @@ class PdfCleaner:
         if self.stats is not None:
             self.stats.structure_source = source
         chapters = self._link_endnotes(chapters)
+        chapters = self._link_displaced_notes(chapters)
+        chapters = self._continue_notes(chapters)
         chapters = self._describe_figures(chapters)
         if not chapters and title_page is None:
             chapters = [ChapterContent("Chapter 1", ())]
@@ -354,6 +369,11 @@ class PdfCleaner:
             elif self._is_noise_text(text):
                 self._drop(page, block.bbox, "ocr_noise", block.text)
             else:
+                x0, y0, x1, y1 = block.bbox
+                if len(text) > 4 and (y1 - y0) > (x1 - x0) * 2 > 0 and self.stats is not None:
+                    self.stats.warn(
+                        f"Rotated or vertical text on page {page.page_number} was kept in reading order."
+                    )
                 kept.append(block)
 
         notes, note_blocks, refs = self._collect_notes(page, kept, body)
@@ -403,7 +423,8 @@ class PdfCleaner:
         x0, y0, x1, y1 = table.bbox
         inside = "".join(b.text for b in page.text_blocks
                          if x0 <= (b.bbox[0] + b.bbox[2]) / 2 <= x1 and y0 <= (b.bbox[1] + b.bbox[3]) / 2 <= y1)
-        cells = "".join(c for row in table.rows for c in row)
+        from pdf_to_epub.model import cell_text
+        cells = "".join(cell_text(c) if not isinstance(c, str) else c for row in table.rows for c in row)
         return not (Counter(_key(inside)) - Counter(_key(cells)))
 
     def _heading_info(self, block: TextBlockData, body: float, page_height: float) -> bool | None:
@@ -590,18 +611,56 @@ class PdfCleaner:
             joined = self._join(joined, line)
         return joined
 
-    def merge_across_pages(self, prev: FlowUnit, item: FlowUnit) -> FlowTextUnit | None:
-        if not (isinstance(prev, FlowTextUnit) and isinstance(item, FlowTextUnit)):
-            return None
-        if prev.kind != "paragraph" or item.kind != "paragraph" or not item.text:
+    def merge_across_pages(self, prev: FlowUnit, item: FlowUnit) -> FlowUnit | None:
+        if isinstance(prev, FlowTableUnit) and isinstance(item, FlowTableUnit):
+            return self._join_tables(prev, item)
+        if not (isinstance(prev, FlowTextUnit) and isinstance(item, FlowTextUnit)) or not item.text:
             return None
         breaks = PAGE_RE.findall(prev.text)
         if (int(breaks[-1]) if breaks else prev.page_number) >= item.page_number:
             return None
         before = strip_markup(prev.text).rstrip().rstrip("\"'”’»)").rstrip()
-        if before.endswith((*TERMINAL_PUNCTUATION, ":")):
+        after = strip_markup(item.text).lstrip()
+        if prev.kind == "heading" and item.kind == "heading" and abs(prev.font_size - item.font_size) < 0.6:
+            if before.endswith((*TERMINAL_PUNCTUATION, ":")) or is_chapter_heading(before, self.language):
+                return None
+            return replace(prev, text=self._join(prev.text, item.text, page_break(item.page_number)))
+        if prev.kind == "verse" and item.kind == "verse":
+            return replace(prev, text=prev.text.rstrip() + "\n" + page_break(item.page_number) + item.text)
+        if prev.kind == "list_item" and item.kind in ("list_item", "paragraph") and not _BULLET_RE.match(after):
+            if before.endswith((*TERMINAL_PUNCTUATION, ":")) and item.kind == "list_item":
+                return None
+            if item.kind == "list_item" and not after[:1].islower():
+                return None
+            if item.kind == "paragraph" and not (after[:1].islower() or _TRAILING_HYPHEN.search(prev.text)):
+                return None
+            return replace(prev, text=self._join(prev.text, item.text, page_break(item.page_number)))
+        if prev.kind != "paragraph" or item.kind != "paragraph":
             return None
-        return replace(prev, text=self._join(prev.text, item.text, page_break(item.page_number)))
+        hyphenated = bool(_TRAILING_HYPHEN.search(prev.text))
+        if before.endswith((*TERMINAL_PUNCTUATION, ":")) and not hyphenated:
+            return None
+        joined = self._join(prev.text, item.text)
+        # Keep a rejoined word whole; the page marker follows it.
+        marker = page_break(item.page_number)
+        if hyphenated and marker not in joined:
+            return replace(prev, text=joined + marker)
+        return replace(prev, text=self._join(prev.text, item.text, marker))
+
+    @staticmethod
+    def _join_tables(prev: FlowTableUnit, item: FlowTableUnit) -> FlowTableUnit | None:
+        """A table that continues on the next page becomes one table."""
+        if prev.page_number >= item.page_number or not prev.rows or not item.rows:
+            return None
+        if len(prev.rows[0]) != len(item.rows[0]):
+            return None
+        rows = list(prev.rows)
+        incoming = list(item.rows)
+        if incoming and rows and incoming[0] == rows[0]:
+            incoming = incoming[1:]
+        if not incoming:
+            return prev
+        return replace(prev, rows=tuple([*rows, *incoming]))
 
     @staticmethod
     def _group_verse(
@@ -679,7 +738,10 @@ class PdfCleaner:
         for block in sorted(blocks, key=lambda b: b.bbox[1]):
             small = 0 < block.max_font_size <= body * 0.95
             lower = block.bbox[1] >= page.height * 0.55 and bool(block.lines)
-            if lower and (small or block.lines[0].starts_with_sup) and LEADING_MARKER_RE.match(block.text.strip()):
+            marked = bool(block.lines) and LEADING_MARKER_RE.match(block.text.strip())
+            # A note may open the page, above the reference that points at it.
+            top_note = bool(marked) and small and block.bbox[1] < page.height * 0.25
+            if (lower or top_note) and (small or block.lines[0].starts_with_sup) and marked:
                 for line in block.lines:
                     match = LEADING_MARKER_RE.match(line.text.strip())
                     markup = line.markup or line.text
@@ -697,13 +759,17 @@ class PdfCleaner:
             for line in block.lines:
                 references.update(line.sup_tokens)
         keys = [normalize_marker(marker) for _, marker, _ in candidates]
-        if not keys or len(set(keys)) != len(keys) or not all(k in references for k in keys):
+        if not keys or len(set(keys)) != len(keys):
             return [], set(), {}
         units, ids, mapping = [], set(), {}
         for (group, marker, parts), key in zip(candidates, keys):
             text = self._join_block_lines([self._normalize_text(p) for p in parts])
             if not strip_markup(text).strip():
-                return [], set(), {}
+                continue
+            if key not in references:
+                # Keep the words in the flow. A later page may hold the reference.
+                self._pending_notes.append((page.page_number, marker, text))
+                continue
             self._note_counter += 1
             mapping[key] = self._note_counter
             ids.update(id(b) for b in group)
@@ -745,6 +811,74 @@ class PdfCleaner:
         final = tuple(new if not isinstance(new, FlowNoteUnit) or new.note_id in linked or new is old else old
                       for old, new in zip(chapters[index].items, note_items))
         return [*updated, replace(chapters[index], items=final), *chapters[index + 1:]]
+
+    def _link_displaced_notes(self, chapters: list[ChapterContent]) -> list[ChapterContent]:
+        """Link a note whose reference is on another page, without dropping the note text."""
+        if not self._pending_notes:
+            return chapters
+        refs: dict[str, list[tuple[int, int]]] = {}
+        for ci, chapter in enumerate(chapters):
+            for ii, item in enumerate(chapter.items):
+                if isinstance(item, FlowTextUnit):
+                    for token in SUP_TOKEN_RE.findall(item.text):
+                        key = normalize_marker(token)
+                        if NOTE_MARKER_RE.match(token.strip()):
+                            refs.setdefault(key, []).append((ci, ii))
+        used = {normalize_marker(n.marker) for c in chapters for n in c.items if isinstance(n, FlowNoteUnit)}
+        linked_keys: set[str] = set()
+        rebuilt = [list(c.items) for c in chapters]
+        for page, marker, text in self._pending_notes:
+            key = normalize_marker(marker)
+            if key in used or key in linked_keys or key not in refs or not strip_markup(text).strip():
+                continue
+            self._note_counter += 1
+            note_id = self._note_counter
+            ci, ii = refs[key][0]
+            item = rebuilt[ci][ii]
+            if isinstance(item, FlowTextUnit):
+                rebuilt[ci][ii] = replace(item, text=link_note_refs(item.text, {key: note_id}))
+            # Remove the note paragraph from wherever it was kept as body text.
+            plain = strip_markup(text).strip()
+            for items in rebuilt:
+                for index, unit in enumerate(items):
+                    if isinstance(unit, FlowTextUnit) and plain and plain in strip_markup(unit.text) and LEADING_MARKER_RE.match(strip_markup(unit.text).strip()):
+                        items.pop(index)
+                        break
+                else:
+                    continue
+                break
+            target = next((n for n, c in enumerate(chapters) if any(u.page_number == page for u in c.items)), len(chapters) - 1)
+            rebuilt[target].append(FlowNoteUnit("note", note_id, marker, text, page))
+            linked_keys.add(key)
+        return [replace(chapter, items=tuple(items)) for chapter, items in zip(chapters, rebuilt)]
+
+    def _continue_notes(self, chapters: list[ChapterContent]) -> list[ChapterContent]:
+        """Append a note that runs onto the next page and does not start a new marker."""
+        flat: list[tuple[int, FlowUnit]] = [(ci, item) for ci, chapter in enumerate(chapters) for item in chapter.items]
+        drop: set[int] = set()
+        updates: dict[int, FlowNoteUnit] = {}
+        for index, (_, item) in enumerate(flat):
+            if not isinstance(item, FlowNoteUnit) or index + 1 >= len(flat):
+                continue
+            before = strip_markup(item.text).rstrip()
+            if before.endswith(TERMINAL_PUNCTUATION):
+                continue
+            nxt = flat[index + 1][1]
+            if not isinstance(nxt, FlowTextUnit) or nxt.kind != "paragraph" or nxt.page_number <= item.page_number:
+                continue
+            plain = strip_markup(nxt.text).strip()
+            if LEADING_MARKER_RE.match(plain) or not plain[:1].islower():
+                continue
+            updates[index] = replace(item, text=self._join(item.text, nxt.text, page_break(nxt.page_number)))
+            drop.add(index + 1)
+        if not updates and not drop:
+            return chapters
+        rebuilt: list[list[FlowUnit]] = [[] for _ in chapters]
+        for index, (ci, item) in enumerate(flat):
+            if index in drop:
+                continue
+            rebuilt[ci].append(updates.get(index, item))
+        return [replace(chapter, items=tuple(items)) for chapter, items in zip(chapters, rebuilt)]
 
     @staticmethod
     def _describe_figures(chapters: list[ChapterContent]) -> list[ChapterContent]:
@@ -856,6 +990,16 @@ class _ChapterBuilder:
         if merged is not None:
             self.items[-1] = merged
             return
+        if isinstance(item, FlowTextUnit) and item.kind == "paragraph":
+            for index in range(len(self.items) - 1, -1, -1):
+                previous = self.items[index]
+                if isinstance(previous, FlowTextUnit) and previous.kind == "paragraph" and _TRAILING_HYPHEN.search(previous.text):
+                    joined = self.cleaner.merge_across_pages(previous, item)
+                    if joined is not None:
+                        self.items[index] = joined
+                        return
+                if isinstance(previous, FlowTextUnit) and previous.page_number == item.page_number:
+                    break
         if not self.items and self.title == "Front Matter" and isinstance(item, FlowTextUnit) and item.kind == "heading":
             self.title = strip_markup(item.text)
         self.items.append(item)

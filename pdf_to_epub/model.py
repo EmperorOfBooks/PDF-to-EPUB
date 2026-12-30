@@ -44,11 +44,32 @@ class FlowImageUnit:
 
 
 @dataclass(frozen=True)
+class NestedTable:
+    """A table that lives inside one cell of another table."""
+
+    rows: tuple[tuple["Cell", ...], ...]
+    has_header_row: bool = False
+    lead: str = ""
+
+
+Cell = Union[str, NestedTable]
+
+
+def cell_text(cell: Cell) -> str:
+    """Visible text of a cell, including any nested table."""
+    if isinstance(cell, NestedTable):
+        parts = [cell.lead] if cell.lead else []
+        parts.extend(cell_text(inner) for row in cell.rows for inner in row)
+        return " ".join(part for part in parts if part)
+    return cell
+
+
+@dataclass(frozen=True)
 class FlowTableUnit:
     kind: str
     y: float
     page_number: int
-    rows: tuple[tuple[str, ...], ...]
+    rows: tuple[tuple[Cell, ...], ...]
     bbox: BBox = (0.0, 0.0, 0.0, 0.0)
     x: float = 0.0
     has_header_row: bool = False
@@ -95,7 +116,7 @@ class CleanedDocument:
 def unit_texts(unit: FlowUnit) -> list[str]:
     """All visible text carried by a flow unit."""
     if isinstance(unit, FlowTableUnit):
-        return [cell for row in unit.rows for cell in row]
+        return [cell_text(cell) for row in unit.rows for cell in row]
     if isinstance(unit, FlowImageUnit):
         return [unit.caption] if unit.caption else []
     if isinstance(unit, FlowNoteUnit):

@@ -152,7 +152,8 @@ def multiset_recall(input_tokens: list[str], produced_tokens: list[str], removed
     expected = expected_tokens(input_tokens, removed)
     total = sum(expected.values())
     if total == 0:
-        return 1.0
+        # An empty denominator is success only when the source itself had no words.
+        return 0.0 if input_tokens else 1.0
     return sum((expected & Counter(produced_tokens)).values()) / total
 
 
@@ -177,6 +178,13 @@ def build_report(
         raw = round(multiset_recall(source, produced), 4)
         denominator = sum(expected_tokens(source, removed).values())
         excluded = len(source) - denominator
+    body = any(
+        not (getattr(item, "kind", "") == "heading")
+        for chapter in document.chapters
+        for item in chapter.items
+    )
+    if recall is not None and source and not body:
+        recall = 0.0
     passed = None if recall is None else recall >= RECALL_THRESHOLD
     cover = dict(stats.cover) if stats.cover else {"classification": "NONE", "confidence": 0.0, "page_number": None}
     report: dict[str, Any] = {

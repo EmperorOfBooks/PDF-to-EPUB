@@ -90,8 +90,11 @@ def test_html_blocks_are_consumed_once(tmp_path):
     tables = [item for item in items if isinstance(item, FlowTableUnit)]
     assert [strip_markup(t.text) for t in texts if "Item" in t.text] == ["Item"]
     assert [t.kind for t in texts if "Item" in t.text] == ["list_item"]
+    from pdf_to_epub.model import NestedTable, cell_text
     assert len(tables) == 1 and len(tables[0].rows) == 1 and len(tables[0].rows[0]) == 2
-    assert "Nested" in tables[0].rows[0][1]
+    nested = tables[0].rows[0][1]
+    assert isinstance(nested, NestedTable)
+    assert "Inner" in nested.lead and "Nested" in cell_text(nested)
     assert not tables[0].has_header_row
     assert not any("Cell" in t.text or t.kind == "heading" for t in texts)
     joined = " ".join(t.text for t in texts)

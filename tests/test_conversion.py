@@ -21,7 +21,7 @@ from pdf_to_epub.cover import TitlePage
 from pdf_to_epub.extractor import ExtractedDocument, ImageData, LineData, PageData, TextBlockData
 from pdf_to_epub.inline import link, note_ref, page_break
 from pdf_to_epub.language import hyphenator_for, is_chapter_heading
-from pdf_to_epub.model import ChapterContent, CleanedDocument, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit, unit_texts
+from pdf_to_epub.model import ChapterContent, CleanedDocument, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit, NestedTable, unit_texts
 
 
 def unpack(path) -> dict[str, str]:
@@ -67,8 +67,10 @@ def test_graphic_cover_becomes_cover_image_only(tmp_path):
 def test_synthesized_cover_and_override(tmp_path):
     source = pdf(tmp_path, book_pdf())
     files = unpack(convert(source, title="Synth Title"))
-    assert 'href="images/cover.svg" media-type="image/svg+xml" properties="cover-image"' in files["content.opf"]
-    assert "Synth Title" in files["images/cover.svg"]
+    assert 'href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"' in files["content.opf"]
+    with zipfile.ZipFile(tmp_path / "stem-name.epub") as archive:
+        cover = archive.read("EPUB/images/cover.jpg")
+    assert cover[:2] == b"\xff\xd8"
     cover = tmp_path / "c.png"
     cover.write_bytes(png_bytes())
     assert 'href="images/cover.jpg"' in unpack(convert(source, cover=cover))["content.opf"]
@@ -288,7 +290,7 @@ def test_rich_markup_passes_epubcheck(tmp_path, jar):
         FlowTextUnit("list_item", "one", page_number=3, level=1), FlowTextUnit("list_item", "two", page_number=4, level=2, ordered=True),
         FlowTextUnit("quote", "quoted", page_number=4), FlowTextUnit("code", "a < b", page_number=4),
         FlowTextUnit("verse", "line\nline", page_number=4),
-        FlowTableUnit("table", 0, 4, (("A", "B"), ("1", "2")), has_header_row=True),
+        FlowTableUnit("table", 0, 4, (("A", "B"), ("1", NestedTable((("n", "m"),), False, "Inner"))), has_header_row=True),
         image(svg, "Vector", "svg"), image(),
         FlowNoteUnit("note", 1, "1", "Foot", 2),
     )

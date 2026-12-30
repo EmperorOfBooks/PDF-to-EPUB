@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from pdf_to_epub import rust_bridge
 from pdf_to_epub.config import DEFAULT_LANGUAGE, DEFAULT_TITLE
-from pdf_to_epub.cover import TitlePage, synthesize_cover_svg
+from pdf_to_epub.cover import TitlePage, synthesize_cover_jpeg, synthesize_cover_svg
 from pdf_to_epub.errors import MetadataError
 from pdf_to_epub.images import normalize_image
 from pdf_to_epub.inline import (
@@ -21,7 +21,9 @@ from pdf_to_epub.inline import (
     SENTINEL_RE, STRONG_CLOSE, STRONG_OPEN, SUB_CLOSE, SUB_OPEN, SUP_CLOSE, SUP_OPEN, strip_markup, xml_safe,
 )
 from pdf_to_epub.language import is_chapter_heading, is_chapter_label, is_rtl_language, normalize_language
-from pdf_to_epub.model import ChapterContent, CleanedDocument, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit, FlowUnit
+from pdf_to_epub.model import (
+    ChapterContent, CleanedDocument, FlowImageUnit, FlowNoteUnit, FlowTableUnit, FlowTextUnit, FlowUnit, NestedTable, cell_text,
+)
 
 EPUB_CSS = """@charset "utf-8";
 @namespace epub "http://www.idpf.org/2007/ops";
@@ -29,7 +31,7 @@ EPUB_CSS = """@charset "utf-8";
 html, body {
   margin: 0;
   padding: 0;
-  font-family: serif;
+  font-family: "Palatino Linotype", Palatino, "Book Antiqua", "Liberation Serif", "Nimbus Roman", serif;
   font-style: normal;
   font-weight: normal;
   line-height: 1.45;
@@ -83,11 +85,11 @@ figcaption {
   font-size: 0.85em;
   margin-top: 0.5em;
   text-indent: 0;
-  color: #555;
+  text-align: center;
 }
 
 pre, code {
-  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-family: "Liberation Mono", "Nimbus Mono PS", "Courier New", monospace;
 }
 
 pre {
@@ -101,16 +103,19 @@ sup, sub { line-height: 0; font-size: 0.75em; }
 a.noteref, a[epub|type~="noteref"] { text-decoration: none; }
 aside[epub|type~="footnote"], aside[epub|type~="endnote"] { font-size: 0.85em; margin: 0.6em 0; }
 aside p { text-indent: 0; text-align: start; }
-pre code { display: block; }
+aside a[epub|type~="backlink"] { margin-right: 0.35em; }
+pre { margin: 1em 0; }
+pre code { display: block; background: transparent; }
 table { border-collapse: collapse; margin: 1.5em auto; max-width: 100%; }
-th, td { border: 1px solid #999; padding: 0.25em 0.5em; text-indent: 0; text-align: start; vertical-align: top; }
-th { background: #eee; }
+th, td { border: 0.5pt solid currentColor; padding: 0.25em 0.5em; text-indent: 0; text-align: start; vertical-align: top; background: transparent; }
+td table, th table { margin: 0.4em 0; }
 section.titlepage { text-align: center; margin-top: 15%; }
 section.titlepage h1, section.titlepage h2 { text-align: center; }
-p.verse { text-indent: 0; text-align: center; margin: 1.5em 0; }
+p.verse { text-indent: 0; text-align: center; margin: 1.5em 0; white-space: normal; }
 p.doc-author, p.doc-imprint { text-indent: 0; text-align: center; margin: 0.8em 0; }
 p.doc-author { font-size: 1.2em; }
-p.doc-imprint { font-size: 0.9em; color: #444; }
+p.doc-imprint { font-size: 0.9em; }
+h1 + p, h2 + p, h3 + p, figure + p, blockquote + p, table + p, pre + p, aside + p { text-indent: 0; }
 span.subtitle { display: block; font-size: 0.8em; font-weight: normal; margin-top: 0.3em; }
 p.doc-subtitle { text-indent: 0; text-align: center; font-size: 1.3em; }
 blockquote { margin: 1em 2em; }
@@ -299,13 +304,13 @@ class EpubBuilder:
             self._warnings.append("Cover image was unreadable; a synthesized cover was used.")
         subtitle = document.title_page.subtitle if document.title_page and not self.title else ""
         title = document.title_page.title if subtitle and document.title_page and self._meta_title == title_page_title(document.title_page) else self._meta_title
-        svg = synthesize_cover_svg(title, author, subtitle if title != self._meta_title else "")
-        return PackageItem("images/cover.svg", "image/svg+xml", svg, "cover-image", "cover-image"), "synthesized"
+        jpeg = synthesize_cover_jpeg(title, author, subtitle if title != self._meta_title else "")
+        return PackageItem("images/cover.jpg", "image/jpeg", jpeg, "cover-image", "cover-image"), "synthesized"
 
     @staticmethod
     def _texts(unit: FlowUnit) -> list[str]:
         if isinstance(unit, FlowTableUnit):
-            return [c for row in unit.rows for c in row]
+            return [cell_text(c) for row in unit.rows for c in row]
         if isinstance(unit, FlowImageUnit):
             return [unit.caption]
         return [] if unit.kind == "code" else [unit.text]
@@ -666,16 +671,22 @@ class EpubBuilder:
         return f'<figure class="{css}"><img src="../{image.file_name}" alt="{esc(alt)}"/>{caption}</figure>'
 
     def _render_table(self, table: FlowTableUnit) -> str:
-        rows = [row for row in table.rows if any(plain(c) or PAGE_RE.search(c) for c in row)]
+        rows = [row for row in table.rows if any(plain(cell_text(c)) or PAGE_RE.search(cell_text(c)) for c in row)]
         if not rows:
             return ""
         self._counts["tables"] += 1
         width = max(len(r) for r in rows)
 
-        def row_html(row: tuple[str, ...], tag: str) -> str:
+        def cell_html(cell: str | NestedTable) -> str:
+            if isinstance(cell, NestedTable):
+                lead = self._inline(cell.lead) if plain(cell.lead) else ""
+                return lead + self._render_table(FlowTableUnit("table", 0, table.page_number, cell.rows, has_header_row=cell.has_header_row))
+            return self._inline(" ".join(cell.split()))
+
+        def row_html(row: tuple, tag: str) -> str:
             scope = ' scope="col"' if tag == "th" else ""
             cells = tuple(row) + ("",) * (width - len(row))
-            return "<tr>" + "".join(f"<{tag}{scope}>{self._inline(' '.join(c.split()))}</{tag}>" for c in cells) + "</tr>"
+            return "<tr>" + "".join(f"<{tag}{scope}>{cell_html(c)}</{tag}>" for c in cells) + "</tr>"
 
         head = f"<thead>{row_html(rows[0], 'th')}</thead>" if table.has_header_row else ""
         body = "".join(row_html(r, "td") for r in rows[1 if table.has_header_row else 0:])

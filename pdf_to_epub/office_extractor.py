@@ -67,6 +67,10 @@ class OfficeExtractor:
             raise OfficeExtractionError(f"Security validation failed on {self.input_path.name}: {error}") from error
         raise OfficeExtractionError(f"Unsupported office format: {self.format or '<none>'}")
 
+    def _note_tool(self, name: str) -> None:
+        if self.stats is not None:
+            self.stats.warnings.append(f"{name} imported {self.input_path.name}.")
+
     def _read(self, reader: DocxReader | HtmlReader) -> CleanedDocument:
         if self.stats is not None:
             self.stats.input_tokens = tokenize_words(reader.source_text())
@@ -86,6 +90,7 @@ class OfficeExtractor:
             converted = source.with_suffix(".docx")
             if result.returncode != 0 or not converted.exists():
                 raise OfficeExtractionError(f"LibreOffice failed to convert {self.input_path.name} to DOCX: {result.stderr.strip()}")
+            self._note_tool("LibreOffice")
             return self._read(DocxReader(converted))
 
     def _via_pandoc(self, pandoc: str) -> CleanedDocument:
@@ -98,6 +103,7 @@ class OfficeExtractor:
                            "--extract-media=media", "--output", output.name, source.name], "Pandoc", tmp)
             if result.returncode != 0 or not output.exists():
                 raise OfficeExtractionError(f"Pandoc failed to convert {self.input_path.name}: {result.stderr.strip()}")
+            self._note_tool("Pandoc")
             return self._read(HtmlReader(output.read_bytes(), media))
 
     def _extract_from_html5(self, html_payload: str, media_dir: Path) -> CleanedDocument:

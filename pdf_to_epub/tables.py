@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import re
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -199,6 +200,14 @@ def _build_whitespace_table(run) -> DetectedTable | None:
         return None
     # Long runs of purely alphabetic cells are more likely multi-column prose.
     if len(rows) > 8 and not any(ch.isdigit() for row in rows for cell in row for ch in cell):
+        return None
+    # A list or a poem can align by accident. A table needs short cells in columns,
+    # not a bullet in the first column or a ragged run of single phrases.
+    first = [row[0] for row in rows if row and row[0]]
+    if first and sum(bool(re.match(r"^(?:[•◦▪●■‣\-*]|\(?\d{1,2}[.)])\s*", cell)) for cell in first) >= max(2, len(first) * 0.6):
+        return None
+    filled = [sum(bool(cell) for cell in row) for row in rows]
+    if filled and sum(n <= 1 for n in filled) >= len(filled) * 0.6:
         return None
     bbox = (
         min(cells[0][0] for _, _, cells in run),

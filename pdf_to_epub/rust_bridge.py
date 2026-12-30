@@ -95,11 +95,20 @@ class _Layout:
                 groups.append((x0, x1, [i]))
         return groups
 
+    def _narrow(self, idx: list[int]) -> list[int]:
+        widths = sorted(self.w(i) for i in idx)
+        typical = widths[len(widths) // 2] if widths else 0.0
+        if typical <= 0:
+            return list(idx)
+        return [i for i in idx if self.w(i) <= typical * 1.8]
+
     def span(self, idx: list[int]) -> tuple[float, float]:
         return min(self.b[i][1] for i in idx), max(self.b[i][3] for i in idx)
 
     def plausible(self, groups: list[Group], strict: bool) -> bool:
         if len(groups) < 2 or any(g[1] - g[0] < self.width * 0.08 for g in groups):
+            return False
+        if any(groups[i + 1][0] < groups[i][1] - max(8.0, self.width * 0.015) for i in range(len(groups) - 1)):
             return False
         if not strict:
             return True
@@ -112,14 +121,14 @@ class _Layout:
         if len(idx) <= 1 or depth > _MAX_DEPTH:
             out.extend(self.rows(idx))
             return
+        narrow = self._narrow(idx)
         groups = self.split(idx)
-        if self.plausible(groups, depth > 0):
+        if len(narrow) == len(idx) and self.plausible(groups, depth > 0):
             for group in reversed(groups) if self.rtl else groups:
                 self.order(group[2], depth + 1, out)
             return
-        narrow = [i for i in idx if self.w(i) <= self.width * 0.5]
         candidates = self.split(narrow)
-        if len(narrow) < len(idx) and len(candidates) >= 2:
+        if len(narrow) < len(idx) and self.plausible(candidates, False):
             cuts = [(a[1] + b[0]) / 2.0 for a, b in zip(candidates, candidates[1:])]
             band: list[int] = []
             for i in sorted(idx, key=lambda i: (self.b[i][1], self.lead(i), i)):
@@ -133,13 +142,17 @@ class _Layout:
             if band:
                 self.order(band, depth + 1, out)
             return
+        if self.plausible(groups, depth > 0):
+            for group in reversed(groups) if self.rtl else groups:
+                self.order(group[2], depth + 1, out)
+            return
         out.extend(self.rows(idx))
 
     def columns(self) -> list[list[int]]:
         idx = list(range(len(self.b)))
         groups = self.split(idx)
         if not self.plausible(groups, False):
-            groups = self.split([i for i in idx if self.w(i) <= self.width * 0.5])
+            groups = self.split(self._narrow(idx))
             if not self.plausible(groups, True):
                 return [self.rows(idx)]
             for i in idx:
